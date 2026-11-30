@@ -29,13 +29,13 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
     sensitivity_rows = []
     for domain in DOMAINS:
         by_rater = df_ratings.groupby('Rater')[domain]
-        rater_stats = by_rater.agg(
-            Mean='mean',
-            SD=lambda values: values.std(ddof=0),
-            Minimum='min',
-            Maximum='max',
-            Missing=lambda values: values.isna().sum(),
-        )
+        rater_stats = pd.DataFrame({
+            'Mean': by_rater.mean(),
+            'SD': by_rater.agg(lambda values: values.std(ddof=0)),
+            'Minimum': by_rater.min(),
+            'Maximum': by_rater.max(),
+            'Missing': by_rater.agg(lambda values: values.isna().sum()),
+        })
         rater_stats['Range'] = rater_stats['Maximum'] - rater_stats['Minimum']
         rater_stats['Zero_Variance'] = rater_stats['SD'].eq(0)
         rater_stats['Extreme_Missingness'] = rater_stats['Missing'].ge(
@@ -273,8 +273,11 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
             )
         model = smf.mixedlm(
             'z_Overall_Proficiency ~ z_Comprehensibility + z_Foreign_Accent',
-            model_data, groups=model_data['Rater'],
-            re_formula='1', vc_formula={'Recording': '0 + C(Recording)'}
+            model_data, groups=np.ones(len(model_data)), re_formula='0',
+            vc_formula={
+                'Rater': '0 + C(Rater)',
+                'Recording': '0 + C(Recording)',
+            }
         ).fit(reml=False, method='lbfgs')
         for term in ['z_Comprehensibility', 'z_Foreign_Accent']:
             model_rows.append({
