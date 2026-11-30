@@ -1,0 +1,157 @@
+<h1 id="databáze-mluvených-projevů-v-češtině-jako-cizím-jazyce-státní-občanství-v-čr-technická-dokumentace">Databáze mluvených projevů v češtině jako cizím jazyce (státní občanství v ČR): technická dokumentace</h1>
+<h2 id="a-základní-údaje">a) Základní údaje</h2>
+<p><strong>Název výsledku:</strong> Databáze mluvených projevů v češtině jako cizím jazyce (státní občanství v ČR)</p>
+<p><strong>Typ výsledku:</strong> S – specializovaná veřejná databáze</p>
+<p><strong>Vlastník výsledku:</strong> Univerzita Karlova</p>
+<p><strong>Tvůrce a správce databáze:</strong> Ústav formální a aplikované lingvistiky, Matematicko-fyzikální fakulta, Univerzita Karlova.</p>
+<p><strong>Uživatelé databáze:</strong> Široká veřejnost, vědecká a odborná komunita, pedagogové a studenti, zejména zájemci o češtinu jako cizí jazyk a o výzkum osvojování češtiny nerodilými mluvčími.</p>
+<p><strong>Umístění databáze:</strong> Databáze je integrována do systému TEITOK (<a href="http://teitok.corpuswiki.org/">http://teitok.corpuswiki.org/</a>), který je provozován na platformě LINDAT/CLARIAH-CZ (<a href="https://lindat.cz/">https://lindat.cz/</a>).</p>
+<p><strong>Veřejná adresa databáze:</strong> <a href="http://hdl.handle.net/11346/H4WT">http://hdl.handle.net/11346/H4WT</a></p>
+<h2 id="b-cíl-výsledku">b) Cíl výsledku</h2>
+<p>Cílem databáze je zpřístupnit autentické mluvené projevy nerodilých mluvčích češtiny na jazykové úrovni B1 podle Společného evropského referenčního rámce pro jazyky (SERR), která je požadována pro udělení státního občanství v České republice. Databáze obsahuje nahrávky zachycující ústní část Certifikované zkoušky z češtiny pro cizince na úrovni B1 (<a href="https://ujop.cuni.cz/cce">https://ujop.cuni.cz/cce</a>). Nahrávky zahrnují dialogy mezi zkoušejícím (rodilým mluvčím) a kandidátem zkoušky (nerodilým mluvčím). Nahrávky jsou opatřeny manuálními přepisy a bohatou lingvistickou anotací.</p>
+<p>Databáze vznikla v rámci projektu realizovaného v Ústavu formální a aplikované lingvistiky Matematicko-fyzikální fakulty Univerzity Karlovy. Její vytvoření navazuje na předchozí výzkum projektu zaměřený na jazykové rysy, které umožňují rozlišovat jednotlivé jazykové úrovně mluvených projevů nerodilých mluvčích češtiny.</p>
+<p>Při tvorbě databáze byly provedeny zejména následující činnosti: sběr audionahrávek, jejich anonymizace, tvorba a revize manuálních přepisů, identifikace jednotlivých mluvčích, časové zarovnání přepisů s nahrávkami, automatická lingvistická anotace a příprava strukturovaných dat pro zveřejnění v prostředí TEITOK.</p>
+<p>Rozsah prací na výsledku: 0,8 FTE</p>
+<p>Databáze je zveřejněna jako specializovaná veřejná databáze a je volně a bezplatně dostupná široké veřejnosti. Je určena zejména k dalšímu lingvistickému výzkumu, výzkumu osvojování češtiny jako cizího jazyka, vývoji a testování metod automatického zpracování mluvené řeči a výukovým účelům. Data mohou sloužit také jako podklad pro experimenty strojového učení zaměřené na automatické hodnocení jazykové úrovně mluvených projevů.</p>
+<h2 id="c-architektura-údajů">c) Architektura údajů</h2>
+<h3 id="základní-popis-databáze-a-rozsah-dat">Základní popis databáze a rozsah dat</h3>
+<p>Databáze obsahuje audionahrávky ústní části Certifikované zkoušky z češtiny pro cizince na úrovni B1 a jejich manuální přepisy ve formátu TEITOK (XML). Jednotlivé soubory TEITOK jsou propojeny s odpovídajícími audionahrávkami ve formátu MP3.</p>
+<p>Poskytovatel nahrávek (Ústav jazykové a odborné přípravy Univerzity Karlovy, ÚJOP UK, https://ujop.cuni.cz/UJOP-1.html) povolil ke zveřejnění pouze vybrané úlohy. Databáze proto obsahuje pouze ty části nahrávek, jejichž zveřejnění bylo poskytovatelem povoleno.</p>
+<p><strong>Rozsah databáze.</strong> Základní statistiky databáze jsou shrnuty v následujícím přehledu:</p>
+<ul>
+<li>Počet audionahrávek: 65</li>
+<li>Celková délka nahrávek v databázi: 4h 51m 48s</li>
+<li>Počet souborů s manuálními přepisy: 65</li>
+<li>Počet tokenů: 29,572</li>
+<li>Počet replik: 3,348</li>
+<li>Jazyk: čeština</li>
+<li>Jazyková úroveň: B1 podle SERR</li>
+</ul>
+<h3 id="struktura-databáze">Struktura databáze</h3>
+<p>Databáze sestáva s nasledujících entit a vazeb mezi nima:</p>
+<ol type="1">
+<li><strong>Recording (Nahrávka)</strong> – Představuje původní zvukový záznam. Ke každé nahrávce může teoreticky existovat více přepisů (v této databázi je to 1:1).</li>
+<li><strong>Document (Dokument)</strong> – Odpovídá jednotlivému transkriptu ve formátu TEITOK (XML). Obsahuje metadata o zkoušce (úroveň CEFR, ID zkoušky, úkol, hodnotitel atd.) a je spojen s nahrávkou.</li>
+<li><strong>Utterance (Replika)</strong> – Jednotlivé repliky uvnitř dokumentu. Obsahují informaci o mluvčím (who) a časových značkách (start, end).</li>
+<li><strong>Token (Slovo)</strong> – Základní lingvistická jednotka (slovo). Obsahuje tvar (form), lemma, slovní druhy (upos, xpos), morfologické rysy a syntaktickou závislost (deprel).<ul>
+<li><em>Rekurzivní vazba:</em> Token může odkazovat sám na sebe (head_token_id), což tvoří stromovou strukturu závislostního syntaktického popisu.</li>
+</ul></li>
+</ol>
+<p><strong>Grafické znázornění struktury databáze.</strong> Nasledující E-R diagram blíže znázorňuje výše popsanou strukturu databáze:</p>
+<p><img src="media/database-er-diagram.png" alt="E-R diagram struktury databáze"></p>
+<p><strong>Struktura souborů TEITOK.</strong> Základním stavebním kamenem, z nějž je sestavená databáze, jsou soubory reprezentující transkripty ve formátu TEITOK. Formát TEITOK je formát XML, který odpovídá standardu Text Encoding Initiative (TEI; <a href="https://www.tei-c.org/">https://www.tei-c.org/</a>), avšak s mírně odlišným přístupem k tokenizaci. Struktura TEITOK souborů v naší databázi je následující:</p>
+<p><strong>Hlavička s metadaty &lt;teiHeader&gt;.</strong> Hlavička souboru TEITOK se skládá z následujících částí:</p>
+<ol type="1">
+<li><strong>&lt;fileDesc&gt; – Popis souboru</strong><ul>
+<li><strong>&lt;titleStmt&gt;:</strong> Obsahuje název souboru a informace o autorech a anotátorech.</li>
+<li><strong>&lt;editionStmt&gt;:</strong> Obsahuje číslo verze.</li>
+<li><strong>&lt;publicationStmt&gt;:</strong> Publikační detaily, jako je vydavatel, datum vydání a licence.</li>
+<li><strong>&lt;sourceDesc&gt;:</strong> Popis zdrojové nahrávky a odkaz na ni.</li>
+</ul></li>
+<li><strong>&lt;encodingDesc&gt; – Popis kódování</strong><ul>
+<li><strong>&lt;projectDesc&gt;:</strong> Stručný popis projektu, v rámci něhož data vznikla.</li>
+<li><strong>&lt;annotationDecl&gt;:</strong> Detaily o jednotlivých krocích anotace (primární, revize, lingvistická anotace).</li>
+</ul></li>
+<li><strong>&lt;profileDesc&gt; – Profil textu</strong><ul>
+<li><strong>&lt;langUsage&gt;:</strong> Použitý jazyk (čeština).</li>
+<li><strong>&lt;textClass&gt;:</strong> Metadata dokumentu:</li>
+<li>database: Název databáze.</li>
+<li>exam-id: Identifikátor zkoušky.</li>
+<li>cefr-level: Úroveň podle SERR. Tato databáze obsahuje výhradně nahrávky zkoušek úrovně B1.</li>
+<li>task-number: Číslo úlohy.</li>
+<li>preannot-source: Zdroj předběžné anotace.</li>
+<li>annotator: Kód anotátora.</li>
+<li>canonical: Hodnota 1 značí kanonický přepis.</li>
+</ul></li>
+</ol>
+<p><strong>Hlavní obsah &lt;text&gt;.</strong> Sekce &lt;text&gt; obsahuje jednotlivé úseky mluveného projevu strukturované pomocí elementů &lt;u&gt;:</p>
+<ul>
+<li><strong>&lt;u&gt;:</strong> Každý element reprezentuje úsek projevu a má atributy:<ul>
+<li>start a end: Počáteční a koncový čas v sekundách.</li>
+<li>who: Mluvčí (např. EXAM_1 pro zkoušejícího a CAND_1 pro kandidáta).</li>
+</ul></li>
+<li><strong>&lt;s&gt;:</strong> Každá věta je označena elementem &lt;s&gt;.</li>
+<li><strong>&lt;tok&gt;:</strong> Elementy tokenů, jejichž atributy popisují lemma, slovní druh, morfologické rysy a syntaktický vztah.</li>
+<li><strong>&lt;anon/&gt;:</strong> Anonymizovaný úsek nahrávky.</li>
+<li><strong>&lt;gap reason="unintelligible"/&gt;:</strong> Nesrozumitelný úsek nahrávky.</li>
+</ul>
+<p><strong>Anotace tokenu v elementu &lt;tok&gt;.</strong> Element &lt;tok&gt; reprezentuje token, jenž většinou odpovída slovu. Každý token je dále popsán nasledujícími atributy, které odpovídají standardům z projektu Universal Dependencies (https://universaldependencies.org/guidelines.html):</p>
+<ul>
+<li><strong>ord</strong>: poradové číslo tokenu ve větě</li>
+<li><strong>lemma</strong>: základní tvar slova</li>
+<li><strong>upos</strong>: značka univerzálního slovního druhu</li>
+<li><strong>xpos</strong>: originální morfologická značka</li>
+<li><strong>feats</strong>: morfologické vlastnosti</li>
+<li><strong>head</strong>: odkaz na rodičovský token</li>
+<li><strong>deprel</strong>: typ závislostního syntaktického vztahu k rodiči</li>
+</ul>
+<p><strong>Úplnost záznamů a metadat.</strong> Jednotlivé záznamy obsahují odpovídající audionahrávku a její manuální přepis. Přepisy obsahují identifikaci mluvčích (zkoušející vs. kandidát zkoušky) a časové značky jednotlivých replik. Součástí přepisů je rovněž automatická lingvistická anotace. Uvedené údaje obsahují všechny záznamy v databázi.</p>
+<p>Rozsah zveřejněných nahrávek je dán souhlasem poskytovatele dat, který povolil zveřejnění pouze vybraných úloh. Zveřejněné nahrávky proto nemusí obsahovat původní záznam celého průběhu zkoušky.</p>
+<h2 id="d-práce-s-údaji-třídění-filtrování-vyhledávání-atd">d) Práce s údaji (třídění, filtrování, vyhledávání atd.)</h2>
+<p>Databáze umožňuje následující funkce:</p>
+<ul>
+<li>Prohlížení audionahrávek a jejich manuálních přepisů.</li>
+<li>Zobrazení jednotlivých replik a identifikace mluvčích.</li>
+<li>Přehrávání nahrávek a synchronizované prohlížení přepisů.</li>
+<li>Zobrazení časových značek začátku a konce jednotlivých replik.</li>
+<li>Zobrazení automatické lingvistické anotace jednotlivých tokenů:<ul>
+<li>slovní druh (PoS),</li>
+<li>morfologický tag,</li>
+<li>podrobné morfologické příznaky (Features),</li>
+<li>lemma (základní tvar slova).</li>
+</ul></li>
+<li>Zobrazení automatické syntaktické analýzy ve formě závislostního stromu.</li>
+<li>Vyhledávání pomocí jazyka CQL.</li>
+<li>Sestavování vyhledávacích dotazů prostřednictvím grafického rozhraní Query Builder.</li>
+<li>Zobrazování výsledků vyhledávání v přehledné podobě.</li>
+<li>Export výsledků vyhledávání ve formátu XML.</li>
+</ul>
+<p>Podrobný návod k používání jednotlivých funkcí a příklady vyhledávání jsou uvedeny v samostatné uživatelské příručce.</p>
+<h2 id="e-použité-softwarové-nástroje">e) Použité softwarové nástroje</h2>
+<p>Databáze je veřejně dostupná prostřednictvím platformy LINDAT/CLARIAH-CZ a systému TEITOK. Přístup k ní je bezplatný a nevyžaduje registraci.</p>
+<p>Samotná data z databáze jsou rovněž uloženy v certifikovaném repozitáři LINDAT/CLARIAH-CZ, jenž zabezpečuje bezpečné uložiště s pravidelným zálohovaním a persistentními identifikátory.</p>
+<p>Pro přípravu a zpracování dat a anotací jsme použili další nástroje, které popisujeme níže.</p>
+<h3 id="teitok">TEITOK</h3>
+<p><a href="http://teitok.corpuswiki.org/">TEITOK</a> je framework pro vytváření, správu a zveřejňování anotovaných korpusů. Umožňuje veškerou práci s databází. Jeho webové rozhraní je implementováno v kombinaci jazyků PHP a JavaScript.</p>
+<p>Pro náš projekt, který kombinuje nahrávky mluveného projevu a jejich přepisy, je stěžejní funkcionalita prostředí TEITOK, která umožňuje vytvářet, zobrazovat a upravovat přepisy nahrávek (<a href="http://www.teitok.org/index.php?action=help&id=wavesurfer">http://www.teitok.org/index.php?action=help&id=wavesurfer</a>).</p>
+<p>K práci se samotnou nahrávkou TEITOK využívá JavaScriptovou knihovnu <a href="http://wavesurfer-js.org/">WaveSurfer.js</a>.</p>
+<p><strong>Uložení dat.</strong> Data korpusu jsou v prostředí TEITOK primárně uložena ve formě souborů. V tomto případě se jedná o nahrávky ve formátu MP3, hlavní části jsou však soubory ve formátu TEITOK, které obsahují všechny přepisy a anotace včetně metadat. Tyto soubory jsou navzájem provázány s odpovídajícími nahrávkami.</p>
+<p>Kromě toho jsou data z databáze uloženy v certifikovaném repozitáři LINDAT/CLARIAH-CZ (viz níže), který zabezpečuje bezpečné uložiště s pravidelným zálohovaním a persistentními identifikátory.</p>
+<p><strong>Dotazování, vyhledávání a filtrování.</strong> Rychlé dotazování, vyhledávání a filtrace jsou umožněny integrovaným <a href="https://cwb.sourceforge.io/files/CQP_Manual.pdf">procesorem dotazů CQP</a>, klíčovou komponentou sady nástrojů <a href="https://cwb.sourceforge.io/">IMS Open Corpus Workbench (CWB)</a>.</p>
+<p>CQP převádí korpusy ve formátu XML do binární podoby a efektivně je indexuje.</p>
+<p>Dotazování v indexovaných korpusech probíhá pomocí jazyka <a href="https://www.cambridge.org/sketch/help/userguides/CQL%20Help%201.3.pdf">CQL</a>, který je standardem v korpusové lingvistice.</p>
+<p>TEITOK také nabízí Query Builder, v němž může uživatel specifikovat dotaz vyplněním formuláře. Výsledek dotazu vrácený z CQP je následně zpracován pomocí TEITOKu a zobrazen uživateli v přehledné formě. Výsledky dotazů je možné stáhnout ve formátu XML.</p>
+<h3 id="repozitář-lindatclariah-cz">Repozitář LINDAT/CLARIAH-CZ</h3>
+<p>Kromě výše uvedeného jsou data z databáze uložena v certifikovaném repozitáři LINDAT/CLARIAH-CZ (<a href="https://lindat.mff.cuni.cz/repository/">https://lindat.mff.cuni.cz/repository/</a>), který provozuje Ústav formální a aplikované lingvistiky Matematicko-fyzikální fakulty Univerzity Karlovy (ÚFAL MFF UK). Repozitář je primárně součástí velké výzkumné infrastruktury LINDAT/CLARIAH-CZ a zároveň je součástí Národní repozitářové platformy (NRP), což je česká implementace evropského cloudu pro otevřenou vědu EOSC (European Open Science Cloud). Je postaven na softwaru CLARIN-DSpace, který patří mezi hlavní systémy dále vyvíjené v rámci NRP. Repozitář je rovněž součástí evropské infrastruktury CLARIN ERIC.</p>
+<p>Celý repozitář pravidelně prochází certifikací CoreTrustSeal (https://www.coretrustseal.org/). Certifikace vychází ze sebehodnocení, které následně posuzují nezávislí recenzenti. Součástí sebehodnocení je také popis ukládání dat, zálohování a perzistentních identifikátorů. Aktuálně platné hodnocení je dostupné na adrese <a href="http://hdl.handle.net/11234/6-CTS">http://hdl.handle.net/11234/6-CTS</a>.</p>
+<p><strong>Uložení a zálohovaní dat.</strong> Repozitář dlouhodobě pečuje o uložené položky a využívá automatizované postupy, včetně kontrol integrity, které zajišťují neporušenost dat a úplnost metadat. Obnova po havárii je řešena vícestupňovým schématem záloh, jehož součástí je týdenní záloha na externím hierarchickém úložišti. Zálohy se provádějí automaticky na samostatné servery a hardwarová platforma i provoz služeb jsou monitorovány. Podrobnosti jsou uvedeny v dokumentu CoreTrustSeal. Zásadou repozitáře je uložené datové sady nemazat.</p>
+<p><strong>Zabezpečení perzistentních identifikátorů.</strong> Každá položka uložená v repozitáři získává perzistentní identifikátor typu Handle, registrovaný ve spolupráci s konsorciem EPIC. Handle i příslušný URL odkaz zůstávájí funkční i při změně technického umístění či adresy repozitáře. Data ze zde popisované databáze jsou k dispozici pod následujícím perzistentním odkazem: <a href="http://hdl.handle.net/11234/1-6311">http://hdl.handle.net/11234/1-6311</a></p>
+<p><strong>Indexace a vyhledávání.</strong> Repozitář LINDAT/CLARIAH-CZ je postaven na softwaru DSpace 7, který <a href="https://wiki.lyrasis.org/spaces/DSDOC7x/pages/104566800/Search+Engine+Optimization">podporuje indexaci</a> obsahu webovými vyhledávači, včetně Google a Google Scholar. Repozitář zveřejňuje mapy webu ve formátu XML i HTML (<code>sitemap_index.xml</code>, <code>sitemap_index.html</code>), na které odkazuje soubor <code>robots.txt</code>. Stránka každé položky navíc obsahuje metadata ve formátu Dublin Core a značky <code>citation_*</code> doporučené pro Google Scholar. Veřejně dostupné položky, včetně dat popisované databáze, jsou tak vyhledávačům snadno dostupné, a to i pod perzistentním odkazem Handle.</p>
+<h3 id="příprava-souborů-teitok">Příprava souborů TEITOK</h3>
+<p>Příprava souborů TEITOK probíhala v několika fázích:</p>
+<ol type="1">
+<li><strong>Manuální anotace.</strong> Všechny nahrávky byly anotovány manuálně od začátku (from scratch), bez využití výstupů systémů pro automatické rozpoznávání řeči. Anotace byly vytvářeny přímo ve formátu TEITOK, který umožňuje zachytit přepisy rozdělené do replik (elementy &lt;u&gt;), identifikaci mluvčích (atribut who) a časové zarovnání replik s nahrávkou (atributy start a end).</li>
+</ol>
+<p>Po nahrání souborů provedly zaškolené anotátorky v prostředí TEITOK manuální přepis nahrávek a jejich anonymizaci v souladu s požadavky Ústavu jazykové a odborné přípravy Univerzity Karlovy (ÚJOP UK), který audionahrávky pro korpus poskytl. Některé anotátorky z opatrnosti anonymizovaly i údaje, které anonymizovány být nemusely (např. smyšlená jména osob).</p>
+<ol type="1">
+<li><strong>Revize.</strong> Ruční kontrola manuálních anotací spoluautorkou databáze.</li>
+<li><strong>Normalizace.</strong> Automatická úprava přepisů, která odstraní odchylky ve jménech mluvčích, seřadí repliky podle počátečního času a přidělí replikám nová sekvenční ID.</li>
+<li><strong>Rozdělení na úlohy a selekce.</strong> Poskytovatel nahrávek (ÚJOP UK) povolil ke zveřejnění pouze vybrané úlohy. Ty jsme museli z nahrávek vystřihnout a upravit časové značky v přepisech, aby se zachovalo zarovnání replik v přepisu s nahrávkou. Pro stříhání nahrávek jsme použili nástroj <a href="https://www.ffmpeg.org/">FFmpeg</a>.</li>
+<li><strong>Lingvistická anotace.</strong> Až do této fáze nebyly repliky v přepisech dále strukturovány. V této fázi jsme text rozdělili na věty (elementy &lt;s&gt;) a následně věty na tokeny (elementy &lt;tok&gt;). Na úrovni tokenů jsou přepisy automaticky lingvisticky anotovány. Každému tokenu je přiděleno lemma, slovní druh, morfologické vlastnosti a syntaktické vztahy. K anotaci byl použit nástroj UDPipe 2, konkrétně model czech-pdt-ud-2.12-230717.</li>
+<li><strong>Doplnění hlavičky TEI.</strong> Na závěr jsme doplnili hlavičku podle všech dostupných metadat, aby odpovídala standardům TEI.</li>
+</ol>
+<p>Všechny nástroje a skripty (převážně v jazycích Python 3 a BASH) jsou k dispozici ve <a href="https://github.com/ufal/evaldio">veřejném repozitáři projektu</a> v adresáři data_preparation.</p>
+<p><strong>Lingvistická anotace.</strong> Přepisy obsahují automatickou lingvistickou anotaci zahrnující tokenizaci, lemmatizaci, morfologickou analýzu a závislostní syntaktickou analýzu.</p>
+<p>Pro lingvistickou anotaci, včetně tokenizace, jsme použili nástroj <a href="https://ufal.mff.cuni.cz/udpipe/2">UDPipe 2</a>, konkrétně model czech-pdt-ud-2.12-230717 pro češtinu.</p>
+<p>Každému tokenu je přiděleno lemma (atribut lemma), jazykově specifická morfologická značka (atribut xpos), slovní druh a morfologické vlastnosti dle kategorizace projektu <a href="https://universaldependencies.org/">Universal Dependencies</a> (atributy upos a feats). Dále je každému tokenu přiřazen odkaz na ID rodiče podle pravidel závislostní syntaxe (atribut head) a typ závislosti tokenu ve vztahu k jeho rodiči (atribut deprel).</p>
+<p>Ačkoli je možné provádět tokenizaci a automatickou lingvistickou anotaci přímo v prostředí TEITOK, my jsme tento proces realizovali samostatně. Důvodem je, že metoda tokenizace v prostředí TEITOK se liší od té, která je optimalizována pro UDPipe, což by mohlo způsobovat chyby při spojování těchto dvou kroků.</p>
+<h2 id="f-prokázání-novosti-a-unikátnosti-specializované-veřejné-databáze">f) Prokázání novosti a unikátnosti specializované veřejné databáze</h2>
+<p>Novost a unikátnost databáze spočívá především v kombinaci autentických audionahrávek ústních zkoušek z češtiny jako cizího jazyka na úrovni B1, jejich manuálních přepisů, identifikace jednotlivých mluvčích, časového zarovnání replik s nahrávkami, odborného hodnocení jazykové úrovně a automatické lingvistické anotace.</p>
+<p>Databáze nevznikla pouhou digitalizací již existujících textových materiálů. Jejímu vytvoření předcházel výzkum zaměřený na sběr a zpracování autentických mluvených projevů, porovnávání metod přepisu mluvené řeči, manuální anotaci a revizi přepisů a také na následnou automatickou lingvistickou anotaci.</p>
+<p>Specifickým přínosem databáze je propojení zvukové podoby mluvených projevů s jejich strukturovaným textovým přepisem a podrobnou lingvistickou anotací. Časové značky jednotlivých replik umožňují přesné propojení textu s odpovídající částí nahrávky a také další analýzy časových charakteristik mluveného projevu. Automatická morfologická a syntaktická anotace umožňuje vyhledávání a analýzu jazykových jevů na různých jazykových rovinách.</p>
+<p>Databáze je určena k dalšímu výzkumu češtiny jako cizího jazyka, osvojování druhého jazyka, hodnocení jazykové úrovně a automatického zpracování mluvené řeči. Její strukturovaná podoba a integrace do prostředí TEITOK umožňují pokročilé vyhledávání a další využití dat.</p>
+<p>Obdobná veřejně přístupná databáze autentických mluvených projevů nerodilých mluvčích češtiny na úrovni B1, která by kombinovala audionahrávky, manuální přepisy, identifikaci mluvčích, časové zarovnání a automatickou lingvistickou anotaci, dosud nebyla k dispozici.</p>
+<h2 id="jak-citovat">Jak citovat</h2>
+<p>Rysová Kateřina, Novák Michal, Rysová Magdaléna, Polák Peter, Bojar Ondřej: <em>Databáze mluvených projevů v češtině jako cizím jazyce (státní občanství v ČR)</em>. Ústav formální a aplikované lingvistiky MFF UK, Praha 2026. Dostupná z WWW <a href="http://hdl.handle.net/11346/H4WT">http://hdl.handle.net/11346/H4WT</a>.</p>
+<h2 id="dedikace">Dedikace</h2>
+<p>Vznik databáze byl financován z prostředků Programu na podporu aplikovaného výzkumu v oblasti národní a kulturní identity na léta 2023 až 2030 (NAKI III) Ministerstva kultury ČR v rámci projektu <em>Automatické hodnocení mluveného projevu v češtině</em> (DH23P03OVV037).</p>

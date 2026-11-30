@@ -1,0 +1,67 @@
+# Databáze mluvených projevů v češtině jako cizím jazyce (státní občanství v ČR): uživatelská příručka
+
+Základní funkce databáze zahrnuje prohlížení záznamů s různými způsoby jejich zobrazení, filtrování záznamů podle různých kategorií a komplexní vyhledávání v obsahu databáze. 
+Databáze rovněž umožňuje stáhnout korpus jako celek nebo stáhnout vybrané záznamy.
+
+## Prohlížení záznamů
+Po vstupu do korpusu se v přehledné tabulce zobrazí všechny záznamy (tj. soubory transkriptů) uložené v databázi. 
+Pro každý soubor s transkriptem tabulka kromě názvu souboru zobrazuje v dalších sloupcích úroveň a identifikátor zkoušky, číslo úlohy, zdroj předběžné anotace (v této databázi vždy hodnota `from_scratch`), kód anotátora a informaci o tom, zda je přepis pro danou nahrávku kanonický (v této databázi vždy hodnota `1`).
+Soubory v tabulce je možné třídit podle hodnot vybraného sloupce.
+Záznamy lze také filtrovat na základě libovolného podřetězce v názvu souboru zadáním tohoto podřetězce do textového pole *Search* umístěného vpravo nad tabulkou. Kliknutím na konkrétní soubor se tento soubor zobrazí.
+
+## Zobrazení souboru
+Databáze umožňuje prohlížet přepisy jednotlivých replik spolu s anotacemi a metadaty a také poslouchat příslušné zvukové nahrávky. 
+Charakter zobrazených informací se liší podle zvoleného režimu zobrazení, mezi kterými lze přepínat v dolní části stránky pod přepisem.
+
+### Režim *Text View*
+Text View je základní režim zobrazení, který se objeví po otevření souboru. 
+V horní části obrazovky se nachází hlavička s názvem přepisu a vybranými metadaty. 
+V dolní části je zobrazen samotný přepis, rozdělený na repliky. 
+Každá replika je označena identifikátorem mluvčího (`EXAM_1` pro zkoušejícího a `CAND_1` pro kandidáta).
+
+Tento režim rovněž umožňuje zobrazit automatickou morfologickou anotaci a lemmatizaci. 
+Po najetí kurzorem na konkrétní token se zobrazí příslušná anotace v kontextu. 
+Pro zobrazení vybraného atributu pro všechny tokeny v přepisu lze využít ovládací prvky umístěné pod hlavičkou, které obsahují následující tlačítka:
+- *PoS*: Zobrazí slovní druhy.
+- *Tag*: Ukáže morfologické tagy.
+- *Features*: Poskytne podrobné morfologické informace.
+- *Lemma*: Zobrazí základní tvary slov.
+
+### Režim *Waveform View*
+V horní části obrazovky se nachází rozšířený ovládací prvek pro přehrávání nahrávky, který zobrazuje graf signálu (tzv. waveform).
+Pod ním jsou zobrazeny přepisy jednotlivých replik.
+Kliknutím na konkrétní repliku se tato replika přehraje.
+
+### Režim *Dependencies*
+Tento režim zobrazuje syntaktickou anotaci.
+Po kliknutí na konkrétní repliku se zobrazí automaticky vygenerovaný závislostní strom, u nějž je možné zobrazit detaily pomocí myši.
+Vpravo nahoře od stromu se nachází tlačítko $\equiv$ pro další možnosti zobrazení stromu.
+Je tak možné uspořádat uzly podle slovosledu, zobrazit interpunkci nebo uložit obrázek stromu ve formátu SVG.
+
+## Filtrování záznamů přes kategorie
+Po kliknutí na tlačítko *Kategorie* v levém hlavním menu je možné filtrovat přepisy na základě hodnot jednotlivých kategorií.
+Například je tak možné zobrazit si pouze seznam kanonických přepisů nebo přepisů od konkrétního anotátora. 
+
+## Vyhledávání
+Vyhledávání v korpusu lze provádět na stránce, která se zobrazí po kliknutí na tlačítko *Hledat* v levém hlavním menu.
+Stránka umožňuje zadávat dotazy ve formátu CQL (Corpus Query Language). Např.
+
+> `[upos = "NUM.*"] [lemma = "otázka"] :: match.text_database = "Databáze mluvených projevů v češtině jako cizím jazyce [(]státní občanství v ČR[)]"`
+>
+> pro nalezení tvarů slova *otázka*, jimž předchází číslovka.
+
+Dotaz je pokaždé nutné doplnit příkazem `:: match.text_database = "Databáze mluvených projevů v češtině jako cizím jazyce [(]státní občanství v ČR[)]"`, aby se zajistilo vyhledávání jenom v této databázi.
+
+Pro usnadnění vyhledávání nabízí rozhraní TEITOK nástroj pro sestavování dotazů. Tento nástroj umožňuje snadno definovat jednoduché dotazy v CQL prostřednictvím formuláře. 
+Stačí kliknout na ikonu *Query builder*, definovat svůj dotaz a poté stisknout tlačítko *Create query*, čímž se dotaz vloží do textového pole CQL, kde jej můžete případně upravit.
+
+## Stahování
+Celý korpus včetně nahrávek a dokumentace je možné stáhnout z hlavního menu vlevo.
+
+Konkrétní přepis lze stáhnout v režimu *Text view* kliknutím na tlačítko *Download XML* umístěné v dolní části stránky.
+
+## Jak citovat
+Rysová Kateřina, Novák Michal, Rysová Magdaléna, Polák Peter, Bojar Ondřej: *Databáze mluvených projevů v češtině jako cizím jazyce (státní občanství v ČR)*. Ústav formální a aplikované lingvistiky MFF UK, Praha 2026. Dostupná z WWW [http://hdl.handle.net/11346/H4WT](http://hdl.handle.net/11346/H4WT).
+
+## Dedikace
+Vznik databáze byl financován z prostředků Programu na podporu aplikovaného výzkumu v oblasti národní a kulturní identity na léta 2023 až 2030 (NAKI III) Ministerstva kultury ČR v rámci projektu _Automatické hodnocení mluveného projevu v češtině_ (DH23P03OVV037).
