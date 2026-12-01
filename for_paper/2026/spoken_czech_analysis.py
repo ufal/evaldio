@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 import matplotlib.pyplot as plt
+import krippendorff
 
 
 DOMAINS = ['Comprehensibility', 'Foreign_Accent', 'Overall_Proficiency']
@@ -420,38 +421,14 @@ def compute_icc_variants(matrix):
 
 
 def krippendorff_alpha_ordinal(matrix):
-    n_targets = matrix.shape[0]
+    matrix = np.asarray(matrix, dtype=float)
     values = matrix[np.isfinite(matrix)]
-    if values.size < 2:
+    if values.size < 2 or np.unique(values).size < 2:
         return np.nan
-    unique_values = np.sort(np.unique(values))
-    counts_total = np.array([np.sum(matrix == value) for value in unique_values], dtype=float)
-    n_total = counts_total.sum()
-    delta_sq = np.zeros((len(unique_values), len(unique_values)))
-    for left in range(len(unique_values)):
-        for right in range(len(unique_values)):
-            if left != right:
-                low, high = min(left, right), max(left, right)
-                distance = counts_total[low:high + 1].sum()
-                distance -= (counts_total[low] + counts_total[high]) / 2
-                delta_sq[left, right] = distance ** 2
-
-    observed_disagreement = 0.0
-    for target in range(n_targets):
-        row = matrix[target]
-        row = row[np.isfinite(row)]
-        if len(row) < 2:
-            continue
-        counts = np.array([np.sum(row == value) for value in unique_values])
-        for left in range(len(unique_values)):
-            for right in range(len(unique_values)):
-                pairs = counts[left] * (counts[left] - 1) if left == right else counts[left] * counts[right]
-                observed_disagreement += pairs * delta_sq[left, right] / (len(row) - 1)
-    observed_disagreement /= n_total
-    expected_disagreement = np.sum(
-        counts_total[:, None] * counts_total[None, :] * delta_sq
-    ) / (n_total * (n_total - 1))
-    return 1 - observed_disagreement / expected_disagreement if expected_disagreement else np.nan
+    return krippendorff.alpha(
+        reliability_data=matrix.T,
+        level_of_measurement='ordinal',
+    )
 
 
 def reliability_analysis(df_ratings, n_boot=2000, seed=42):
