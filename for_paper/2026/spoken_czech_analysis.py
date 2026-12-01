@@ -1,0 +1,708 @@
+from itertools import combinations
+from pathlib import Path
+import re
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+import matplotlib.pyplot as plt
+import krippendorff
+
+
+DOMAINS = ['Comprehensibility', 'Foreign_Accent', 'Overall_Proficiency']
+DOMAIN_LABELS = {
+    'Comprehensibility': 'Comprehensibility',
+    'Foreign_Accent': 'Foreign accent',
+    'Overall_Proficiency': 'Overall Czech proficiency',
+}
+COLORS = ['#E69F00', '#56B4E9', '#009E73']
+
+
+def load_ratings(tsv_candidates=None):
+    tsv_candidates = tsv_candidates or [Path('students.tsv'), Path('for_paper/2026/students.tsv')]
+    tsv_path = next((path for path in tsv_candidates if path.exists()), None)
+    if tsv_path is None:
+        raise FileNotFoundError(
+            'Could not find students.tsv; run this notebook from the repository '
+            'or for_paper/2026 directory'
+        )
+    raw = pd.read_csv(tsv_path, sep='\t')
+    print(f'Raw shape: {raw.shape}  ({raw.shape[0]} raters × {raw.shape[1]} columns)')
+    records = []
+    for column in raw.columns:
+        recording, criterion = column.rsplit(' [', 1)
+        match = re.search(r'(A\d+-\d{6}_\d{2}-task\d+)', str(recording))
+        records.append({
+            'column': column,
+            'Recording': match.group(1) if match else None,
+            'criterion': criterion.rstrip(']'),
+        })
+    column_metadata = pd.DataFrame(records)
+    recording_ids = column_metadata['Recording'].drop_duplicates().tolist()
+    adult_score_values = [96.52, 65.22, 93.91, 94.78, 91.30, 86.09, 89.57, 100.00]
+    if len(recording_ids) != len(adult_score_values) or column_metadata['Recording'].isna().any():
+        raise ValueError(f'Expected eight identifiable recording IDs, found {len(recording_ids)}')
+    adult_scores = dict(zip(recording_ids, adult_score_values))
+    criterion_map = {
+        'Srozumitelnost': 'Comprehensibility',
+        'Přízvuk': 'Foreign_Accent',
+        'Čeština': 'Overall_Proficiency',
+    }
+    column_metadata['domain'] = column_metadata['criterion'].map(criterion_map)
+    unknown = column_metadata.loc[column_metadata['domain'].isna(), 'criterion'].unique().tolist()
+    if unknown:
+        raise ValueError(f'Unknown rating criteria in students.tsv: {unknown}')
+
+    raw.index.name = 'Rater'
+    df_ratings = (
+        raw.reset_index()
+        .melt(id_vars='Rater', var_name='column', value_name='score')
+        .merge(column_metadata[['column', 'Recording', 'domain']], on='column')
+        .pivot(index=['Rater', 'Recording'], columns='domain', values='score')
+        .reset_index()
+    )
+    df_ratings['Rater'] += 1
+    df_ratings['Adult_Score'] = df_ratings['Recording'].map(adult_scores)
+    print(
+        f'Loaded Ratings Dataset: {df_ratings.Rater.nunique()} raters × '
+        f'{df_ratings.Recording.nunique()} recordings × 3 domains'
+    )
+    return df_ratings, adult_scores
+
+
+def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs')):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    n_raters = df_ratings['Rater'].nunique()
+    n_recordings = df_ratings['Recording'].nunique()
+    expected_cells = n_raters * n_recordings * len(DOMAINS)
+    missing_cells = int(df_ratings[DOMAINS].isna().sum().sum())
+    print(f'Missing ratings: {missing_cells}/{expected_cells} ({missing_cells / expected_cells:.1%})')
+
+    rater_rows = []
+    sensitivity_rows = []
+    for domain in DOMAINS:
+        by_rater = df_ratings.groupby('Rater')[domain]
+        rater_stats = pd.DataFrame({
+            'Mean': by_rater.mean(),
+            'SD': by_rater.agg(lambda values: values.std(ddof=0)),
+            'Minimum': by_rater.min(),
+            'Maximum': by_rater.max(),
+            'Missing': by_rater.agg(lambda values: values.isna().sum()),
+        })
+        rater_stats['Range'] = rater_stats['Maximum'] - rater_stats['Minimum']
+        rater_stats['Zero_Variance'] = rater_stats['SD'].eq(0)
+        rater_stats['Extreme_Missingness'] = rater_stats['Missing'].ge(
+            max(1, int(np.ceil(n_recordings * 0.25)))
+        )
+        for measure in ['Mean', 'SD', 'Range']:
+            values = rater_stats[measure].dropna()
+            rater_rows.append({
+                'Criterion': DOMAIN_LABELS[domain],
+                'Measure': measure,
+                'Median': values.median(),
+                'IQR': values.quantile(0.75) - values.quantile(0.25),
+            })
+
+        zero_variance_raters = rater_stats.index[rater_stats['Zero_Variance']]
+        primary = df_ratings.groupby('Recording')[domain].mean()
+        sensitivity = df_ratings.loc[~df_ratings['Rater'].isin(zero_variance_raters)]
+        sensitivity = sensitivity.groupby('Recording')[domain].mean()
+        primary_rank = primary.rank(ascending=False, method='average')
+        sensitivity_rank = sensitivity.rank(ascending=False, method='average')
+        sensitivity_rows.append({
+            'Criterion': DOMAIN_LABELS[domain],
+            'Zero-variance raters': int(rater_stats['Zero_Variance'].sum()),
+            'Raters with extreme missingness': int(rater_stats['Extreme_Missingness'].sum()),
+            'Max mean shift after exclusion': float((primary - sensitivity).abs().max()),
+            'Max rank shift after exclusion': float((primary_rank - sensitivity_rank).abs().max()),
+        })
+
+    df_rater_summary = pd.DataFrame(rater_rows)
+    df_screening_sensitivity = pd.DataFrame(sensitivity_rows)
+    print('\nRater-level distributions (median and IQR across raters):')
+    print(df_rater_summary.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    print('\nRater screening and zero-variance sensitivity:')
+    print(df_screening_sensitivity.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    print('Extreme missingness is defined as at least 25% of a rater’s recordings missing for a criterion.')
+    print('All raters are retained in the primary summaries and analyses.')
+
+    for domain in DOMAINS:
+        mean = df_ratings.groupby('Rater')[domain].transform('mean')
+        sd = df_ratings.groupby('Rater')[domain].transform(lambda values: values.std(ddof=0))
+        z_column = f'{domain}_z'
+        z = (df_ratings[domain] - mean) / sd.replace(0, np.nan)
+        df_ratings[z_column] = z.mask(sd.eq(0) & df_ratings[domain].notna(), 0)
+
+    profile_rows = []
+    for recording, recording_rows in df_ratings.groupby('Recording'):
+        for domain in DOMAINS:
+            values = recording_rows[domain].dropna()
+            profile_rows.append({
+                'Recording': recording,
+                'Criterion': domain,
+                'Student mean': values.mean(),
+                'Student SD': values.std(ddof=1),
+                'Student median': values.median(),
+                'Student IQR': values.quantile(0.75) - values.quantile(0.25),
+                'Within-rater z mean': recording_rows[f'{domain}_z'].mean(),
+            })
+    df_recording_profiles = pd.DataFrame(profile_rows)
+    df_recording_profiles['Expert score (0–100 source scale)'] = (
+        df_recording_profiles['Recording'].map(adult_scores)
+    )
+    ordering = (
+        df_recording_profiles[df_recording_profiles['Criterion'].eq('Overall_Proficiency')]
+        .set_index('Recording')['Student mean'].sort_values(ascending=False).index.tolist()
+    )
+    df_recording_profiles['Recording'] = pd.Categorical(
+        df_recording_profiles['Recording'], categories=ordering, ordered=True
+    )
+    df_recording_profiles = df_recording_profiles.sort_values(
+        ['Recording', 'Criterion']
+    ).reset_index(drop=True)
+    df_table1 = df_recording_profiles.pivot(
+        index='Recording', columns='Criterion',
+        values=['Student mean', 'Student SD', 'Student median', 'Student IQR', 'Within-rater z mean']
+    )
+    df_table1.columns = [
+        f'{DOMAIN_LABELS[domain]} {measure}'
+        for measure, domain in df_table1.columns
+    ]
+    df_table1.insert(
+        0, 'Adult expert score (0–100 source scale)',
+        [adult_scores[recording] for recording in df_table1.index]
+    )
+    df_table1 = df_table1.reindex(ordering)
+    print('\nTable 1: Recording overview (expert scores stay on their source scale):')
+    print(df_table1.to_string(float_format=lambda x: f'{x:.2f}'))
+    print('\nRecording-level profiles (expert scores remain on their source 0–100 scale):')
+    print(df_recording_profiles.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 7), sharey=True)
+    for ax, domain, color in zip(axes, DOMAINS, COLORS):
+        groups = [
+            df_ratings.loc[df_ratings['Recording'].eq(recording), domain].dropna().to_numpy()
+            for recording in ordering
+        ]
+        positions = np.arange(len(ordering))
+        ax.boxplot(groups, vert=False, positions=positions, widths=0.55, showfliers=False)
+        rng = np.random.default_rng(42)
+        for y, values in zip(positions, groups):
+            ax.scatter(
+                values, y + rng.uniform(-0.15, 0.15, len(values)),
+                s=7, alpha=0.16, color=color, edgecolors='none'
+            )
+        means = [np.mean(values) for values in groups]
+        ax.scatter(means, positions, color='black', marker='D', s=22, label='Student mean', zorder=4)
+        ax.set_xlim(1, 10)
+        ax.set_xticks(range(1, 11))
+        ax.set_xlabel('Student rating (1–10)')
+        ax.set_title(DOMAIN_LABELS[domain])
+        ax.set_yticks(positions, [str(recording) for recording in ordering])
+        expert_ax = ax.twiny()
+        expert_ax.set_xlim(0, 100)
+        expert_ax.scatter(
+            [adult_scores[recording] for recording in ordering],
+            positions, marker='*', color='#D55E00', s=55, label='Adult expert (0–100%)', zorder=5
+        )
+        expert_ax.set_xlabel('Adult expert score (0–100%)')
+        expert_ax.tick_params(axis='x', labelsize=8)
+    from matplotlib.lines import Line2D
+
+    fig.legend(
+        [Line2D([0], [0], color='black', marker='D', linestyle='none'),
+         Line2D([0], [0], color='#D55E00', marker='*', linestyle='none')],
+        ['Student mean', 'Adult expert (0–100%)'],
+        loc='upper center', ncol=2
+    )
+    fig.suptitle('Student rating distributions by recording and criterion', y=1.05)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(output_dir / 'fig1_recording_profiles.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_rater_summary, df_screening_sensitivity, df_recording_profiles
+
+
+def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
+    z_rows = []
+    for domain in DOMAINS:
+        z_column = f'{domain}_z'
+        if z_column not in df_ratings:
+            mean = df_ratings.groupby('Rater')[domain].transform('mean')
+            sd = df_ratings.groupby('Rater')[domain].transform(lambda values: values.std(ddof=0))
+            z = (df_ratings[domain] - mean) / sd.replace(0, np.nan)
+            df_ratings[z_column] = z.mask(sd.eq(0) & df_ratings[domain].notna(), 0)
+        for recording, group in df_ratings.groupby('Recording'):
+            values = group[z_column].dropna()
+            z_rows.append({
+                'Recording': recording,
+                'Criterion': domain,
+                'Z-score SD': values.std(ddof=0),
+                'Z-score IQR': values.quantile(0.75) - values.quantile(0.25),
+            })
+    df_disagreement = pd.DataFrame(z_rows)
+    thresholds = df_disagreement.groupby('Criterion')['Z-score SD'].transform(
+        lambda values: values.quantile(0.75)
+    )
+    low_thresholds = df_disagreement.groupby('Criterion')['Z-score SD'].transform(
+        lambda values: values.quantile(0.25)
+    )
+    df_disagreement['Dispersion flag'] = np.select(
+        [df_disagreement['Z-score SD'].ge(thresholds),
+         df_disagreement['Z-score SD'].le(low_thresholds)],
+        ['Higher dispersion', 'Lower dispersion'],
+        default='Typical dispersion'
+    )
+    print('Within-rater standardized disagreement by recording:')
+    print(df_disagreement.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    heatmap = df_disagreement.pivot(index='Recording', columns='Criterion', values='Z-score SD')
+    fig, ax = plt.subplots(figsize=(8, 6))
+    image = ax.imshow(heatmap.to_numpy(), aspect='auto', cmap='magma')
+    ax.set_xticks(range(len(heatmap.columns)), [DOMAIN_LABELS[d] for d in heatmap.columns], rotation=20, ha='right')
+    ax.set_yticks(range(len(heatmap.index)), [str(recording) for recording in heatmap.index])
+    for row in range(heatmap.shape[0]):
+        for col in range(heatmap.shape[1]):
+            ax.text(col, row, f'{heatmap.iloc[row, col]:.2f}', ha='center', va='center', color='white')
+    fig.colorbar(image, ax=ax, label='Across-rater SD of within-rater z-scores')
+    ax.set_title('Recording-level listener disagreement')
+    fig.tight_layout()
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    fig.savefig(Path(output_dir) / 'recording_disagreement_heatmap.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_disagreement
+
+
+def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('outputs')):
+    means = df_ratings.groupby('Recording')[DOMAINS].mean()
+    means['Adult expert'] = means.index.map(adult_scores)
+    ranks = means[DOMAINS].rank(ascending=False, method='average')
+    df_rank_divergence = pd.DataFrame({
+        'Recording': ranks.index,
+        'Foreign accent rank': ranks['Foreign_Accent'].to_numpy(),
+        'Comprehensibility rank': ranks['Comprehensibility'].to_numpy(),
+        'Accent–comprehensibility rank gap': (
+            ranks['Foreign_Accent'] - ranks['Comprehensibility']
+        ).to_numpy(),
+    }).sort_values(
+        'Accent–comprehensibility rank gap',
+        key=lambda values: values.abs(), ascending=False
+    )
+    print('Recording-level rank divergence (largest accent/comprehensibility gaps first):')
+    print(df_rank_divergence.to_string(index=False))
+    pairs = list(combinations(means.columns, 2))
+    rng = np.random.default_rng(42)
+    correlation_rows = []
+    for left, right in pairs:
+        x, y = means[left].to_numpy(dtype=float), means[right].to_numpy(dtype=float)
+        tau = stats.kendalltau(x, y, variant='b').statistic
+        rho = stats.spearmanr(x, y).statistic
+        boot_tau, boot_rho = [], []
+        for _ in range(n_boot):
+            indices = rng.choice(len(x), len(x), replace=True)
+            if np.unique(x[indices]).size > 1 and np.unique(y[indices]).size > 1:
+                boot_tau.append(stats.kendalltau(x[indices], y[indices], variant='b').statistic)
+                boot_rho.append(stats.spearmanr(x[indices], y[indices]).statistic)
+        tau_ci = np.nanpercentile(boot_tau, [2.5, 97.5]) if boot_tau else [np.nan, np.nan]
+        rho_ci = np.nanpercentile(boot_rho, [2.5, 97.5]) if boot_rho else [np.nan, np.nan]
+        correlation_rows.append({
+            'Measure pair': f'{DOMAIN_LABELS.get(left, left)} – {DOMAIN_LABELS.get(right, right)}',
+            'Kendall tau-b': tau,
+            'Tau-b 95% recording-bootstrap CI': f'[{tau_ci[0]:.3f}, {tau_ci[1]:.3f}]',
+            'Spearman rho': rho,
+            'Rho 95% recording-bootstrap CI': f'[{rho_ci[0]:.3f}, {rho_ci[1]:.3f}]',
+        })
+    df_correlations = pd.DataFrame(correlation_rows)
+
+    model_rows = []
+    try:
+        import statsmodels.formula.api as smf
+
+        model_data = df_ratings[['Rater', 'Recording', 'Overall_Proficiency',
+                                 'Comprehensibility', 'Foreign_Accent']].dropna().copy()
+        for column in ['Overall_Proficiency', 'Comprehensibility', 'Foreign_Accent']:
+            sd = model_data[column].std(ddof=0)
+            model_data[f'z_{column}'] = (
+                (model_data[column] - model_data[column].mean()) / sd if sd else 0
+            )
+        model = smf.mixedlm(
+            'z_Overall_Proficiency ~ z_Comprehensibility + z_Foreign_Accent',
+            model_data, groups=np.ones(len(model_data)), re_formula='0',
+            vc_formula={
+                'Rater': '0 + C(Rater)',
+                'Recording': '0 + C(Recording)',
+            }
+        ).fit(reml=False, method='lbfgs')
+        for term in ['z_Comprehensibility', 'z_Foreign_Accent']:
+            model_rows.append({
+                'Predictor': term[2:] if term.startswith('z_') else term,
+                'Standardized estimate': model.fe_params[term],
+                '95% CI lower': model.conf_int().loc[term, 0],
+                '95% CI upper': model.conf_int().loc[term, 1],
+                'p-value': model.pvalues[term],
+            })
+        df_model = pd.DataFrame(model_rows)
+    except ImportError:
+        df_model = pd.DataFrame(columns=[
+            'Predictor', 'Standardized estimate', '95% CI lower', '95% CI upper', 'p-value'
+        ])
+        print('\nMixed-effects model skipped: statsmodels is not installed.')
+    except Exception as error:
+        df_model = pd.DataFrame(columns=[
+            'Predictor', 'Standardized estimate', '95% CI lower', '95% CI upper', 'p-value'
+        ])
+        print(f'\nMixed-effects model could not be fit: {error}')
+
+    model_table = df_model.rename(columns={'Predictor': 'Measure pair'}).copy()
+    model_table['Measure pair'] = 'Mixed model: ' + model_table['Measure pair']
+    for column in df_correlations.columns:
+        if column not in model_table:
+            model_table[column] = np.nan
+    for column in model_table.columns:
+        if column not in df_correlations:
+            df_correlations[column] = np.nan
+    df_table3 = pd.concat([df_correlations, model_table[df_correlations.columns]], ignore_index=True)
+    print('Table 3: Recording-level correlations and standardized mixed-model estimates')
+    print(df_table3.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    standardized = (means - means.mean()) / means.std(ddof=0).replace(0, np.nan)
+    plot_order = ['Foreign_Accent', 'Comprehensibility', 'Overall_Proficiency', 'Adult expert']
+    fig, ax = plt.subplots(figsize=(9, 6))
+    x_positions = np.arange(len(plot_order))
+    for recording, row in standardized.iterrows():
+        ax.plot(x_positions, row[plot_order].to_numpy(dtype=float), marker='o', alpha=0.8,
+                label=str(recording))
+    ax.set_xticks(x_positions, [DOMAIN_LABELS.get(name, name) for name in plot_order])
+    ax.set_ylabel('Standardized recording-level score')
+    ax.set_title('Student–expert profiles across the eight recordings')
+    ax.axhline(0, color='#7F7F7F', linewidth=0.8, linestyle=':')
+    ax.legend(ncol=2, fontsize=8)
+    fig.tight_layout()
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    fig.savefig(Path(output_dir) / 'fig3_criterion_alignment.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_table3, df_model
+
+
+def compute_icc(matrix):
+    n_targets, n_raters = matrix.shape
+    if not np.isfinite(matrix).all() or n_targets < 2 or n_raters < 2:
+        raise ValueError('ICC requires at least two targets and two complete raters')
+    grand_mean = matrix.mean()
+    ms_targets = n_raters * ((matrix.mean(axis=1) - grand_mean) ** 2).sum() / (n_targets - 1)
+    ms_raters = n_targets * ((matrix.mean(axis=0) - grand_mean) ** 2).sum() / (n_raters - 1)
+    residuals = (
+        matrix - matrix.mean(axis=1, keepdims=True)
+        - matrix.mean(axis=0, keepdims=True) + grand_mean
+    )
+    ms_error = (residuals ** 2).sum() / ((n_targets - 1) * (n_raters - 1))
+    between = ms_targets - ms_error
+    icc21 = between / (
+        ms_targets + (n_raters - 1) * ms_error
+        + n_raters * (ms_raters - ms_error) / n_targets
+    )
+    icc2k = between / (ms_targets + (ms_raters - ms_error) / n_targets)
+    return icc21, icc2k
+
+
+def compute_icc_variants(matrix):
+    icc21, icc2k = compute_icc(matrix)
+    n_targets, n_raters = matrix.shape
+    grand_mean = matrix.mean()
+    ms_targets = n_raters * ((matrix.mean(axis=1) - grand_mean) ** 2).sum() / (n_targets - 1)
+    residuals = (
+        matrix - matrix.mean(axis=1, keepdims=True)
+        - matrix.mean(axis=0, keepdims=True) + grand_mean
+    )
+    ms_error = (residuals ** 2).sum() / ((n_targets - 1) * (n_raters - 1))
+    between = ms_targets - ms_error
+    icc31 = between / (ms_targets + (n_raters - 1) * ms_error)
+    icc3k = between / ms_targets if ms_targets else np.nan
+    return icc21, icc31, icc2k, icc3k
+
+
+def krippendorff_alpha_ordinal(matrix):
+    matrix = np.asarray(matrix, dtype=float)
+    values = matrix[np.isfinite(matrix)]
+    if values.size < 2 or np.unique(values).size < 2:
+        return np.nan
+    return krippendorff.alpha(
+        reliability_data=matrix.T,
+        level_of_measurement='ordinal',
+    )
+
+
+def reliability_analysis(df_ratings, n_boot=2000, seed=42):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for domain in DOMAINS:
+        matrix = df_ratings.pivot(index='Recording', columns='Rater', values=domain).to_numpy()
+        complete = np.isfinite(matrix).all(axis=0)
+        icc_matrix = matrix[:, complete]
+        if icc_matrix.shape[1] < 2:
+            raise ValueError(f'{domain} has fewer than two complete raters')
+        icc_samples, alpha_samples = [], []
+        for _ in range(n_boot):
+            sampled_complete = rng.integers(0, icc_matrix.shape[1], size=icc_matrix.shape[1])
+            icc_samples.append(compute_icc_variants(icc_matrix[:, sampled_complete]))
+            sampled_all = rng.integers(0, matrix.shape[1], size=matrix.shape[1])
+            alpha_samples.append(krippendorff_alpha_ordinal(matrix[:, sampled_all]))
+        point = compute_icc_variants(icc_matrix)
+        icc_ci = np.percentile(icc_samples, [2.5, 97.5], axis=0)
+        alpha_ci = np.nanpercentile(alpha_samples, [2.5, 97.5])
+        rows.append({
+            'Criterion': domain,
+            'Krippendorff alpha [95% CI]': (
+                f'{krippendorff_alpha_ordinal(matrix):.3f} '
+                f'[{alpha_ci[0]:.3f}, {alpha_ci[1]:.3f}]'
+            ),
+            'ICC(2,1) [95% rater-bootstrap CI]': (
+                f'{point[0]:.3f} [{icc_ci[0, 0]:.3f}, {icc_ci[1, 0]:.3f}]'
+            ),
+            'ICC(3,1)': point[1],
+            'Delta ICC(3,1) - ICC(2,1)': point[1] - point[0],
+            'ICC group size': icc_matrix.shape[1],
+            'ICC(2,k) [complete panel]': point[2],
+            'ICC(3,k) [complete panel]': point[3],
+        })
+    result = pd.DataFrame(rows)
+    print('Inter-rater reliability (95% intervals resample raters, not recordings):')
+    print(result.to_string(index=False))
+    return result
+
+
+def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=1000, seed=42):
+    rng = np.random.default_rng(seed)
+    boot_results = {domain: {'ICC21': [], 'ICC2k': [], 'Alpha': []} for domain in DOMAINS}
+    for domain in DOMAINS:
+        matrix = df_ratings.pivot(index='Recording', columns='Rater', values=domain).to_numpy()
+        for _ in range(n_boot):
+            sampled = matrix[rng.choice(matrix.shape[0], size=matrix.shape[0], replace=True)]
+            complete = np.isfinite(sampled).all(axis=0)
+            if complete.sum() < 2 or np.var(sampled[:, complete]) <= 1e-5:
+                continue
+            icc21, icc2k = compute_icc(sampled[:, complete])
+            boot_results[domain]['ICC21'].append(icc21)
+            boot_results[domain]['ICC2k'].append(icc2k)
+            boot_results[domain]['Alpha'].append(krippendorff_alpha_ordinal(sampled))
+
+    rows = []
+    for domain, measures in boot_results.items():
+        rows.append({
+            'Criterion': domain,
+            **{
+                f'{name} mean [95% CI]': (
+                    f'{np.mean(values):.3f} '
+                    f'[{np.percentile(values, 2.5):.3f}, {np.percentile(values, 97.5):.3f}]'
+                )
+                for name, values in measures.items()
+            },
+        })
+    summary = pd.DataFrame(rows)
+    print('Target-level bootstrap results:')
+    print(summary.to_string(index=False))
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    for ax, domain in zip(axes, DOMAINS):
+        values = boot_results[domain]['Alpha']
+        ax.hist(values, bins=30, color=COLORS[0], edgecolor='white', alpha=0.8)
+        ci_lo, ci_hi = np.percentile(values, [2.5, 97.5])
+        ax.axvline(np.mean(values), color='#D55E00', linewidth=2,
+                   label=f'Mean: {np.mean(values):.2f}')
+        ax.axvline(ci_lo, color='#E69F00', linestyle='--',
+                   label=f'95% CI: [{ci_lo:.2f}, {ci_hi:.2f}]')
+        ax.axvline(ci_hi, color='#E69F00', linestyle='--')
+        ax.set_title(DOMAIN_LABELS[domain])
+        ax.set_xlabel("Krippendorff's alpha")
+        ax.set_ylabel('Frequency')
+        ax.legend(loc='upper left')
+    fig.suptitle("Target-bootstrap distributions of Krippendorff's alpha")
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_dir / 'fig1_bootstrap_alpha_distributions.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return summary
+
+
+def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'),
+                             panel_sizes=None, n_sims=2000, seed=43):
+    panel_sizes = panel_sizes or [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+    rng = np.random.default_rng(seed)
+    recording_order = sorted(df_ratings['Recording'].unique())
+    expert = np.array([adult_scores[recording] for recording in recording_order])
+    draws = {domain: {size: [] for size in panel_sizes} for domain in DOMAINS}
+    for domain in DOMAINS:
+        wide = df_ratings.pivot(index='Recording', columns='Rater', values=domain).reindex(recording_order)
+        matrix = wide.loc[:, wide.notna().all(axis=0)].to_numpy()
+        if matrix.shape[1] < max(size for size in panel_sizes if size < 90):
+            raise ValueError(f'{domain} has too few complete raters for panel-size simulation')
+        full_means = matrix.mean(axis=1)
+        for size in panel_sizes:
+            for _ in range(n_sims):
+                sampled = rng.choice(matrix.shape[1], size=size, replace=(size == 90))
+                panel = matrix[:, sampled]
+                panel_means = panel.mean(axis=1)
+                metrics = (
+                    compute_icc(panel)[1],
+                    stats.spearmanr(panel_means, full_means).statistic,
+                    np.sqrt(np.mean((panel_means - full_means) ** 2)),
+                    stats.kendalltau(panel_means, expert, variant='b').statistic,
+                    stats.spearmanr(panel_means, expert).statistic,
+                )
+                draws[domain][size].append(metrics)
+
+    rows = []
+    for domain in DOMAINS:
+        for size in panel_sizes:
+            values = np.asarray(draws[domain][size])
+            ci = np.nanpercentile(values[:, 0], [2.5, 97.5])
+            rows.append({
+                'Criterion': domain, 'Raters (m)': size,
+                'ICC(2,m) mean': np.nanmean(values[:, 0]),
+                'ICC 95% lower': ci[0], 'ICC 95% upper': ci[1],
+                'Median rank stability rho': np.nanmedian(values[:, 1]),
+                'Median RMSD': np.nanmedian(values[:, 2]),
+                'Median expert Kendall tau-b': np.nanmedian(values[:, 3]),
+                'Median expert Spearman rho': np.nanmedian(values[:, 4]),
+            })
+    result = pd.DataFrame(rows)
+    print('Panel stability summary:')
+    print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    color_map = dict(zip(DOMAINS, COLORS))
+    for domain in DOMAINS:
+        subset = result[result['Criterion'].eq(domain)]
+        ax.plot(subset['Raters (m)'], subset['ICC(2,m) mean'], marker='o',
+                linewidth=2, color=color_map[domain], label=DOMAIN_LABELS[domain])
+        ax.fill_between(subset['Raters (m)'], subset['ICC 95% lower'],
+                        subset['ICC 95% upper'], color=color_map[domain], alpha=0.16)
+    ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1, label='ICC = 0.80')
+    ax.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
+    ax.set_xlabel('Adolescent raters in panel (m)')
+    ax.set_ylabel('Group-mean reliability ICC(2,m)')
+    ax.set_ylim(min(0, result['ICC 95% lower'].min()), 1)
+    ax.legend(loc='lower right')
+    ax.set_title('Rater panel size and stability')
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_dir / 'fig2_panel_size_stability.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return result
+
+
+def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
+    data = df_ratings[['Rater', 'Recording', 'Overall_Proficiency']].dropna().copy()
+    data['y_norm'] = (data['Overall_Proficiency'] - 1) / 9
+    raters = data['Rater'].unique()
+    recordings = data['Recording'].unique()
+    rater_index = {rater: index for index, rater in enumerate(raters)}
+    recording_index = {recording: index for index, recording in enumerate(recordings)}
+    severity = np.zeros(len(raters))
+    ability = np.zeros(len(recordings))
+    for _ in range(50):
+        for recording, index in recording_index.items():
+            subset = data[data['Recording'].eq(recording)]
+            indices = subset['Rater'].map(rater_index).to_numpy()
+            expected = 1 / (1 + np.exp(severity[indices] - ability[index]))
+            ability[index] += np.mean(subset['y_norm'] - expected)
+        for rater, index in rater_index.items():
+            subset = data[data['Rater'].eq(rater)]
+            indices = subset['Recording'].map(recording_index).to_numpy()
+            expected = 1 / (1 + np.exp(severity[index] - ability[indices]))
+            severity[index] += np.mean(expected - subset['y_norm'])
+    severity -= severity.mean()
+    infit = []
+    for rater, index in rater_index.items():
+        subset = data[data['Rater'].eq(rater)]
+        indices = subset['Recording'].map(recording_index).to_numpy()
+        expected = 1 / (1 + np.exp(severity[index] - ability[indices]))
+        variance = expected * (1 - expected)
+        residual_sq = (subset['y_norm'].to_numpy() - expected) ** 2
+        infit.append(residual_sq.sum() / variance.sum() if variance.sum() else 1)
+    result = pd.DataFrame({
+        'Rater': raters, 'Rater_Severity_Logits': severity, 'Infit_MnSq': infit,
+    })
+    erratic = result[result['Infit_MnSq'] > 1.5]
+    halo = result[result['Infit_MnSq'] < 0.5]
+    print('MFRM rater calibration:')
+    print(f'Raters calibrated: {len(result)}; erratic: {len(erratic)}; halo-effect: {len(halo)}')
+    print(result.sort_values('Rater_Severity_Logits', ascending=False).head(5).to_string(index=False))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    ax1.hist(result['Rater_Severity_Logits'], bins=20, color=COLORS[0], edgecolor='white')
+    ax1.set_title('Distribution of rater severity')
+    ax1.set_xlabel('Severity logits (higher = stricter)')
+    ax1.set_ylabel('Number of raters')
+    ax2.scatter(result['Rater_Severity_Logits'], result['Infit_MnSq'], color='#222222', alpha=0.7)
+    ax2.axhline(1.5, color='#D55E00', linestyle='--', label='Erratic cutoff (>1.5)')
+    ax2.axhline(0.5, color='#E69F00', linestyle='--', label='Halo cutoff (<0.5)')
+    ax2.axhline(1, color='#7F7F7F', linestyle=':')
+    ax2.set_title('Rater fit diagnostics')
+    ax2.set_xlabel('Severity logits')
+    ax2.set_ylabel('Infit mean-square')
+    ax2.legend()
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_dir / 'fig3_mfrm_rater_calibration.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return result
+
+
+def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
+    grouped = df_ratings.groupby('Recording').agg({
+        'Overall_Proficiency': 'mean',
+        'Comprehensibility': 'mean',
+        'Foreign_Accent': 'mean',
+        'Adult_Score': 'first',
+    }).reset_index()
+    grouped['Student_Prof_Pct'] = (grouped['Overall_Proficiency'] - 1) / 9 * 100
+    grouped['Diff_Adult_minus_Student'] = grouped['Adult_Score'] - grouped['Student_Prof_Pct']
+    grouped['Mean_Score'] = (grouped['Adult_Score'] + grouped['Student_Prof_Pct']) / 2
+    bias = grouped['Diff_Adult_minus_Student'].mean()
+    sd_diff = grouped['Diff_Adult_minus_Student'].std(ddof=0)
+    upper, lower = bias + 1.96 * sd_diff, bias - 1.96 * sd_diff
+    slope, intercept, r_value, p_value, _ = stats.linregress(
+        grouped['Overall_Proficiency'], grouped['Adult_Score']
+    )
+    cutoff_student = (60 - intercept) / slope
+    print(f'Pearson r = {r_value:.3f} (p = {p_value:.4f})')
+    print(f'Adult score (%) = {slope:.2f} × Student score + {intercept:.2f}')
+    print(f'Bland–Altman bias = {bias:.2f}%; 95% limits = [{lower:.2f}%, {upper:.2f}%]')
+    print(f'CCE A2 60% threshold maps to student score {cutoff_student:.2f}/10')
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    ax1.scatter(grouped['Overall_Proficiency'], grouped['Adult_Score'],
+                color=COLORS[0], s=70, zorder=3)
+    x_values = np.linspace(grouped['Overall_Proficiency'].min(),
+                           grouped['Overall_Proficiency'].max(), 100)
+    ax1.plot(x_values, slope * x_values + intercept, color=COLORS[0],
+             label=f'Linear fit (r = {r_value:.2f})')
+    ax1.axhline(60, color='#D55E00', linestyle='--', label='CCE A2 threshold (60%)')
+    ax1.axvline(cutoff_student, color='#E69F00', linestyle=':',
+                label=f'Student cutoff ({cutoff_student:.2f}/10)')
+    for _, row in grouped.iterrows():
+        ax1.annotate(str(row['Recording']), (row['Overall_Proficiency'], row['Adult_Score']),
+                     xytext=(5, 5), textcoords='offset points', fontsize=8)
+    ax1.set_xlabel('Student proficiency rating (1–10)')
+    ax1.set_ylabel('Adult expert assessment (0–100%)')
+    ax1.legend(loc='upper left')
+    ax2.scatter(grouped['Mean_Score'], grouped['Diff_Adult_minus_Student'],
+                color='#222222', s=60)
+    ax2.axhline(bias, color='#D55E00', linewidth=2, label=f'Mean bias ({bias:.1f}%)')
+    ax2.axhline(upper, color='#7F7F7F', linestyle='--', label=f'+1.96 SD ({upper:.1f}%)')
+    ax2.axhline(lower, color='#7F7F7F', linestyle='--', label=f'-1.96 SD ({lower:.1f}%)')
+    for _, row in grouped.iterrows():
+        ax2.annotate(str(row['Recording']), (row['Mean_Score'], row['Diff_Adult_minus_Student']),
+                     xytext=(5, 5), textcoords='offset points', fontsize=8)
+    ax2.set_xlabel('Mean of adult and student rescaled scores (%)')
+    ax2.set_ylabel('Difference (adult % - student %)')
+    ax2.legend(loc='upper right')
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_dir / 'fig4_scale_equating_bland_altman.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return grouped
