@@ -97,7 +97,6 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
     df_recording_profiles['Expert score (0–100 source scale)'] = (
         df_recording_profiles['Recording'].map(adult_scores)
     )
-    df_recording_profiles['Recording'] = pd.to_numeric(df_recording_profiles['Recording'])
     ordering = (
         df_recording_profiles[df_recording_profiles['Criterion'].eq('Overall_Proficiency')]
         .set_index('Recording')['Student mean'].sort_values(ascending=False).index.tolist()
@@ -118,7 +117,7 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
     ]
     df_table1.insert(
         0, 'Adult expert score (0–100 source scale)',
-        [adult_scores[int(recording)] for recording in df_table1.index]
+        [adult_scores[recording] for recording in df_table1.index]
     )
     df_table1 = df_table1.reindex(ordering)
     print('\nTable 1: Recording overview (expert scores stay on their source scale):')
@@ -146,11 +145,11 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
         ax.set_xticks(range(1, 11))
         ax.set_xlabel('Student rating (1–10)')
         ax.set_title(DOMAIN_LABELS[domain])
-        ax.set_yticks(positions, [f'R{int(recording)}' for recording in ordering])
+        ax.set_yticks(positions, [str(recording) for recording in ordering])
         expert_ax = ax.twiny()
         expert_ax.set_xlim(0, 100)
         expert_ax.scatter(
-            [adult_scores[int(recording)] for recording in ordering],
+            [adult_scores[recording] for recording in ordering],
             positions, marker='*', color='#D55E00', s=55, label='Adult expert (0–100%)', zorder=5
         )
         expert_ax.set_xlabel('Adult expert score (0–100%)')
@@ -206,7 +205,7 @@ def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
     fig, ax = plt.subplots(figsize=(8, 6))
     image = ax.imshow(heatmap.to_numpy(), aspect='auto', cmap='magma')
     ax.set_xticks(range(len(heatmap.columns)), [DOMAIN_LABELS[d] for d in heatmap.columns], rotation=20, ha='right')
-    ax.set_yticks(range(len(heatmap.index)), [f'R{int(r)}' for r in heatmap.index])
+    ax.set_yticks(range(len(heatmap.index)), [str(recording) for recording in heatmap.index])
     for row in range(heatmap.shape[0]):
         for col in range(heatmap.shape[1]):
             ax.text(col, row, f'{heatmap.iloc[row, col]:.2f}', ha='center', va='center', color='white')
@@ -281,7 +280,7 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
         ).fit(reml=False, method='lbfgs')
         for term in ['z_Comprehensibility', 'z_Foreign_Accent']:
             model_rows.append({
-                'Predictor': term.removeprefix('z_'),
+                'Predictor': term[2:] if term.startswith('z_') else term,
                 'Standardized estimate': model.fe_params[term],
                 '95% CI lower': model.conf_int().loc[term, 0],
                 '95% CI upper': model.conf_int().loc[term, 1],
@@ -317,7 +316,7 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
     x_positions = np.arange(len(plot_order))
     for recording, row in standardized.iterrows():
         ax.plot(x_positions, row[plot_order].to_numpy(dtype=float), marker='o', alpha=0.8,
-                label=f'R{int(recording)}')
+                label=str(recording))
     ax.set_xticks(x_positions, [DOMAIN_LABELS.get(name, name) for name in plot_order])
     ax.set_ylabel('Standardized recording-level score')
     ax.set_title('Student–expert profiles across the eight recordings')
