@@ -19,20 +19,23 @@ DOMAIN_LABELS = {
 COLORS = ['#E69F00', '#56B4E9', '#009E73']
 RECORDING_KEY_ALIASES = {'A2-220919_03': 'A2-221205_01'}
 EXPERT_CRITERIA = [
-    'Personal info',
-    'Habits & events',
-    'Likes & abilities',
-    'Situation handling',
-    'Everyday functions',
-    'Asking',
-    'Opinioning',
-    'Interaction',
-    'Lexical range',
-    'Descriptive phrases',
-    'Syntax',
-    'Intelligible speech',
-    'Pronounciation',
-    'Cohesion',
+    f'{scope}: {criterion}'
+    for scope, criterion in [
+        ('Task1', 'Personal info'),
+        ('Task1', 'Habits & events'),
+        ('Task1', 'Likes & abilities'),
+        ('Task2', 'Situation handling'),
+        ('Task2', 'Everyday functions'),
+        ('Task3', 'Asking'),
+        ('Task3', 'Opinioning'),
+        ('Global', 'Interaction'),
+        ('Global', 'Lexical range'),
+        ('Global', 'Descriptive phrases'),
+        ('Global', 'Syntax'),
+        ('Global', 'Intelligible speech'),
+        ('Global', 'Pronounciation'),
+        ('Global', 'Cohesion'),
+    ]
 ]
 EXPERT_CRITERION_MAX = dict(zip(
     EXPERT_CRITERIA, [2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1]
