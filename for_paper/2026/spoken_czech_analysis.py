@@ -17,6 +17,7 @@ DOMAIN_LABELS = {
     'Overall_Proficiency': 'Overall Czech proficiency',
 }
 COLORS = ['#E69F00', '#56B4E9', '#009E73']
+RECORDING_KEY_ALIASES = {'A2-220919_03': 'A2-221205_01'}
 EXPERT_CRITERION_MAX = {
     f'criterium {number}': maximum
     for number, maximum in enumerate([2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1], start=1)
@@ -28,7 +29,8 @@ EXPERT_SCORE_CRITERIA = [
 
 def recording_key(recording):
     match = re.search(r'(A\d+).*?(\d{6}_\d{2})', str(recording))
-    return f'{match.group(1)}-{match.group(2)}' if match else None
+    key = f'{match.group(1)}-{match.group(2)}' if match else None
+    return RECORDING_KEY_ALIASES.get(key, key)
 
 
 def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
