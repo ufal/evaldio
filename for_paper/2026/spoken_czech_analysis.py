@@ -133,16 +133,7 @@ def load_expert_ratings(experts_tsv_candidates=None):
     expert_data['Expert_Full_Exam_Percent'] = (
         expert_data[criteria].sum(axis=1) / full_exam_maximum * 100
     )
-    expert_means = expert_data.groupby('Recording_Key')[
-        ['Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
-    ].mean()
-    expert_recordings = (
-        expert_data[['Recording_Key', 'session id']]
-        .drop_duplicates('Recording_Key')
-        .set_index('Recording_Key')['session id']
-    )
-    df_expert_ratings = expert_means.reset_index()
-    df_expert_ratings['Recording'] = df_expert_ratings['Recording_Key'].map(expert_recordings)
+    expert_data['Recording'] = expert_data['session id']
     print(
         f'Loaded Expert Dataset: {expert_data["expert id"].nunique()} experts × '
         f'{expert_data["session id"].nunique()} recordings × '
@@ -150,10 +141,22 @@ def load_expert_ratings(experts_tsv_candidates=None):
         f'({expert_maximum} max points), full exam: {len(criteria)} criteria '
         f'({full_exam_maximum} max points)'
     )
-    return df_expert_ratings
+    return expert_data
 
 
 def merge_ratings(df_student_ratings, df_expert_ratings):
+    expert_scores = [
+        'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent'
+    ]
+    expert_means = df_expert_ratings.groupby('Recording_Key', as_index=False)[
+        expert_scores
+    ].mean()
+    expert_recordings = (
+        df_expert_ratings[['Recording_Key', 'Recording']]
+        .drop_duplicates('Recording_Key')
+        .set_index('Recording_Key')['Recording']
+    )
+    expert_means['Recording'] = expert_means['Recording_Key'].map(expert_recordings)
     student_recordings_by_key = {
         recording_key(recording): recording
         for recording in df_student_ratings['Recording'].drop_duplicates()
@@ -161,9 +164,7 @@ def merge_ratings(df_student_ratings, df_expert_ratings):
     df_ratings = df_student_ratings.copy()
     df_ratings['Recording_Key'] = df_ratings['Recording'].map(recording_key)
     df_ratings = df_ratings.merge(
-        df_expert_ratings[
-            ['Recording_Key', 'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
-        ],
+        expert_means[['Recording_Key', *expert_scores]],
         how='left',
         on='Recording_Key',
         validate='many_to_one',
@@ -173,7 +174,7 @@ def merge_ratings(df_student_ratings, df_expert_ratings):
         'Expert_Full_Exam_Percent': 'Adult_Full_Exam_Score',
     })
     adult_scores = {}
-    for row in df_expert_ratings.itertuples(index=False):
+    for row in expert_means.itertuples(index=False):
         recording = student_recordings_by_key.get(row.Recording_Key, row.Recording)
         adult_scores[recording] = row.Expert_Task2_Global_Percent
     matched_recordings = sum(
