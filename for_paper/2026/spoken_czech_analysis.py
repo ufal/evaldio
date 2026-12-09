@@ -1,6 +1,7 @@
 from itertools import combinations
 from pathlib import Path
 import re
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -16,9 +17,21 @@ DOMAIN_LABELS = {
     'Overall_Proficiency': 'Overall Czech proficiency',
 }
 COLORS = ['#E69F00', '#56B4E9', '#009E73']
+EXPERT_CRITERION_MAX = {
+    f'criterium {number}': maximum
+    for number, maximum in enumerate([2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1], start=1)
+}
+EXPERT_SCORE_CRITERIA = [
+    f'criterium {number}' for number in [4, 5, 8, 9, 10, 11, 12, 13, 14]
+]
 
 
-def load_ratings(tsv_candidates=None):
+def recording_key(recording):
+    match = re.search(r'(A\d+).*?(\d{6}_\d{2})', str(recording))
+    return f'{match.group(1)}-{match.group(2)}' if match else None
+
+
+def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
     tsv_candidates = tsv_candidates or [Path('students.tsv'), Path('for_paper/2026/students.tsv')]
     tsv_path = next((path for path in tsv_candidates if path.exists()), None)
     if tsv_path is None:
@@ -39,10 +52,75 @@ def load_ratings(tsv_candidates=None):
         })
     column_metadata = pd.DataFrame(records)
     recording_ids = column_metadata['Recording'].drop_duplicates().tolist()
-    adult_score_values = [96.52, 65.22, 93.91, 94.78, 91.30, 86.09, 89.57, 100.00]
-    if len(recording_ids) != len(adult_score_values) or column_metadata['Recording'].isna().any():
-        raise ValueError(f'Expected eight identifiable recording IDs, found {len(recording_ids)}')
-    adult_scores = dict(zip(recording_ids, adult_score_values))
+    if column_metadata['Recording'].isna().any():
+        raise ValueError('Could not identify all recording IDs in students.tsv')
+
+    experts_tsv_candidates = experts_tsv_candidates or [
+        Path('experts.tsv'), Path('for_paper/2026/experts.tsv')
+    ]
+    experts_tsv_path = next((path for path in experts_tsv_candidates if path.exists()), None)
+    if experts_tsv_path is None:
+        raise FileNotFoundError('Could not find experts.tsv')
+    expert_data = pd.read_csv(experts_tsv_path, sep='\t')
+    expert_data.columns = expert_data.columns.astype(str).str.strip()
+    required_columns = {'session id', 'expert id'}
+    if not required_columns.issubset(expert_data.columns):
+        raise ValueError('experts.tsv must contain session id and expert id columns')
+    criteria = [
+        column for column in expert_data.columns
+        if re.fullmatch(r'criterium\s+\d+', column, flags=re.IGNORECASE)
+    ]
+    if set(criteria) != set(EXPERT_CRITERION_MAX):
+        raise ValueError(f'Expected 14 expert criteria in experts.tsv, found {len(criteria)}')
+    expert_data[criteria] = expert_data[criteria].apply(pd.to_numeric, errors='raise')
+    if expert_data[criteria].isna().any().any():
+        raise ValueError('Expert criterion scores in experts.tsv must not be missing')
+    exceeding_maximum = pd.DataFrame(index=expert_data.index)
+    for criterion, maximum in EXPERT_CRITERION_MAX.items():
+        if expert_data[criterion].lt(0).any():
+            raise ValueError(f'{criterion} scores cannot be negative')
+        exceeding_maximum[criterion] = expert_data[criterion].gt(maximum)
+    exceeded_count = int(exceeding_maximum.to_numpy().sum())
+    if exceeded_count:
+        exceeded_criteria = ', '.join(
+            exceeding_maximum.columns[exceeding_maximum.any()].tolist()
+        )
+        warnings.warn(
+            f'Capping {exceeded_count} expert ratings above their rubric maximum '
+            f'in {exceeded_criteria}.',
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        for criterion, maximum in EXPERT_CRITERION_MAX.items():
+            expert_data[criterion] = expert_data[criterion].clip(upper=maximum)
+    expert_data['Recording_Key'] = expert_data['session id'].map(recording_key)
+    if expert_data['Recording_Key'].isna().any():
+        raise ValueError('Could not identify all recording IDs in experts.tsv')
+    expert_maximum = sum(EXPERT_CRITERION_MAX[criterion] for criterion in EXPERT_SCORE_CRITERIA)
+    full_exam_maximum = sum(EXPERT_CRITERION_MAX.values())
+    expert_data['Expert_Task2_Global_Percent'] = (
+        expert_data[EXPERT_SCORE_CRITERIA].sum(axis=1) / expert_maximum * 100
+    )
+    expert_data['Expert_Full_Exam_Percent'] = (
+        expert_data[criteria].sum(axis=1) / full_exam_maximum * 100
+    )
+    expert_means = expert_data.groupby('Recording_Key')[
+        ['Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
+    ].mean()
+    student_recordings_by_key = {
+        recording_key(recording): recording for recording in recording_ids
+    }
+    expert_recordings_by_key = (
+        expert_data[['Recording_Key', 'session id']]
+        .drop_duplicates('Recording_Key')
+        .set_index('Recording_Key')['session id']
+    )
+    adult_scores = {}
+    full_exam_scores = {}
+    for key, scores in expert_means.iterrows():
+        recording = student_recordings_by_key.get(key, expert_recordings_by_key[key])
+        adult_scores[recording] = scores['Expert_Task2_Global_Percent']
+        full_exam_scores[recording] = scores['Expert_Full_Exam_Percent']
     criterion_map = {
         'Srozumitelnost': 'Comprehensibility',
         'Přízvuk': 'Foreign_Accent',
@@ -63,6 +141,17 @@ def load_ratings(tsv_candidates=None):
     )
     df_ratings['Rater'] += 1
     df_ratings['Adult_Score'] = df_ratings['Recording'].map(adult_scores)
+    df_ratings['Adult_Full_Exam_Score'] = df_ratings['Recording'].map(full_exam_scores)
+    matched_recordings = sum(recording in adult_scores for recording in recording_ids)
+    print(
+        f'Loaded Expert Dataset: {expert_data["expert id"].nunique()} experts × '
+        f'{expert_data["session id"].nunique()} recordings × '
+        f'Task 2/global: {len(EXPERT_SCORE_CRITERIA)} criteria '
+        f'({expert_maximum} max points), full exam: {len(criteria)} criteria '
+        f'({full_exam_maximum} max points); '
+        f'{matched_recordings}/{len(recording_ids)} student recordings matched; '
+        f'{len(adult_scores) - matched_recordings} expert-only recordings retained'
+    )
     print(
         f'Loaded Ratings Dataset: {df_ratings.Rater.nunique()} raters × '
         f'{df_ratings.Recording.nunique()} recordings × 3 domains'
@@ -148,8 +237,12 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
                 'Within-rater z mean': recording_rows[f'{domain}_z'].mean(),
             })
     df_recording_profiles = pd.DataFrame(profile_rows)
-    df_recording_profiles['Expert score (0–100 source scale)'] = (
+    full_exam_scores = df_ratings.groupby('Recording')['Adult_Full_Exam_Score'].first().to_dict()
+    df_recording_profiles['Expert Task 2 + Global score (% of 14 max points)'] = (
         df_recording_profiles['Recording'].map(adult_scores)
+    )
+    df_recording_profiles['Expert full-exam score (% of 23 max points)'] = (
+        df_recording_profiles['Recording'].map(full_exam_scores)
     )
     ordering = (
         df_recording_profiles[df_recording_profiles['Criterion'].eq('Overall_Proficiency')]
@@ -170,13 +263,17 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
         for measure, domain in df_table1.columns
     ]
     df_table1.insert(
-        0, 'Adult expert score (0–100 source scale)',
-        [adult_scores[recording] for recording in df_table1.index]
+        0, 'Expert full-exam score (% of 23 max points)',
+        [full_exam_scores.get(recording, np.nan) for recording in df_table1.index]
+    )
+    df_table1.insert(
+        0, 'Expert Task 2 + Global score (% of 14 max points)',
+        [adult_scores.get(recording, np.nan) for recording in df_table1.index]
     )
     df_table1 = df_table1.reindex(ordering)
-    print('\nTable 1: Recording overview (expert scores stay on their source scale):')
+    print('\nTable 1: Recording overview (expert percentages with and without Task 1/3):')
     print(df_table1.to_string(float_format=lambda x: f'{x:.2f}'))
-    print('\nRecording-level profiles (expert scores remain on their source 0–100 scale):')
+    print('\nRecording-level profiles (expert percentages with and without Task 1/3):')
     print(df_recording_profiles.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
     fig, axes = plt.subplots(1, 3, figsize=(18, 7), sharey=True)
@@ -202,10 +299,17 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
         ax.set_yticks(positions, [str(recording) for recording in ordering])
         expert_ax = ax.twiny()
         expert_ax.set_xlim(0, 100)
-        expert_ax.scatter(
-            [adult_scores[recording] for recording in ordering],
-            positions, marker='*', color='#D55E00', s=55, label='Adult expert (0–100%)', zorder=5
-        )
+        expert_points = [
+            (position, adult_scores[recording])
+            for position, recording in enumerate(ordering)
+            if recording in adult_scores
+        ]
+        if expert_points:
+            expert_ax.scatter(
+                [score for _, score in expert_points],
+                [position for position, _ in expert_points],
+                marker='*', color='#D55E00', s=55, label='Adult expert (0–100%)', zorder=5
+            )
         expert_ax.set_xlabel('Adult expert score (0–100%)')
         expert_ax.tick_params(axis='x', labelsize=8)
     from matplotlib.lines import Line2D
@@ -294,10 +398,14 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
     correlation_rows = []
     for left, right in pairs:
         x, y = means[left].to_numpy(dtype=float), means[right].to_numpy(dtype=float)
-        tau = stats.kendalltau(x, y, variant='b').statistic
-        rho = stats.spearmanr(x, y).statistic
+        valid = np.isfinite(x) & np.isfinite(y)
+        x, y = x[valid], y[valid]
+        tau = stats.kendalltau(x, y, variant='b').statistic if len(x) >= 2 else np.nan
+        rho = stats.spearmanr(x, y).statistic if len(x) >= 2 else np.nan
         boot_tau, boot_rho = [], []
         for _ in range(n_boot):
+            if len(x) < 2:
+                break
             indices = rng.choice(len(x), len(x), replace=True)
             if np.unique(x[indices]).size > 1 and np.unique(y[indices]).size > 1:
                 boot_tau.append(stats.kendalltau(x[indices], y[indices], variant='b').statistic)
@@ -529,7 +637,8 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
     panel_sizes = panel_sizes or [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
     rng = np.random.default_rng(seed)
     recording_order = sorted(df_ratings['Recording'].unique())
-    expert = np.array([adult_scores[recording] for recording in recording_order])
+    expert = np.array([adult_scores.get(recording, np.nan) for recording in recording_order])
+    expert_available = np.isfinite(expert)
     draws = {domain: {size: [] for size in panel_sizes} for domain in DOMAINS}
     for domain in DOMAINS:
         wide = df_ratings.pivot(index='Recording', columns='Rater', values=domain).reindex(recording_order)
@@ -546,8 +655,12 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
                     compute_icc(panel)[1],
                     stats.spearmanr(panel_means, full_means).statistic,
                     np.sqrt(np.mean((panel_means - full_means) ** 2)),
-                    stats.kendalltau(panel_means, expert, variant='b').statistic,
-                    stats.spearmanr(panel_means, expert).statistic,
+                    stats.kendalltau(
+                        panel_means[expert_available], expert[expert_available], variant='b'
+                    ).statistic,
+                    stats.spearmanr(
+                        panel_means[expert_available], expert[expert_available]
+                    ).statistic,
                 )
                 draws[domain][size].append(metrics)
 
@@ -658,6 +771,9 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
         'Foreign_Accent': 'mean',
         'Adult_Score': 'first',
     }).reset_index()
+    grouped = grouped.dropna(subset=['Adult_Score']).copy()
+    if len(grouped) < 2:
+        raise ValueError('Scale equating requires at least two recordings with expert scores')
     grouped['Student_Prof_Pct'] = (grouped['Overall_Proficiency'] - 1) / 9 * 100
     grouped['Diff_Adult_minus_Student'] = grouped['Adult_Score'] - grouped['Student_Prof_Pct']
     grouped['Mean_Score'] = (grouped['Adult_Score'] + grouped['Student_Prof_Pct']) / 2
