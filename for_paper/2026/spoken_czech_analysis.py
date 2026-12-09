@@ -33,7 +33,7 @@ def recording_key(recording):
     return RECORDING_KEY_ALIASES.get(key, key)
 
 
-def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
+def load_student_ratings(tsv_candidates=None):
     tsv_candidates = tsv_candidates or [Path('students.tsv'), Path('for_paper/2026/students.tsv')]
     tsv_path = next((path for path in tsv_candidates if path.exists()), None)
     if tsv_path is None:
@@ -57,6 +57,33 @@ def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
     if column_metadata['Recording'].isna().any():
         raise ValueError('Could not identify all recording IDs in students.tsv')
 
+    criterion_map = {
+        'Srozumitelnost': 'Comprehensibility',
+        'Přízvuk': 'Foreign_Accent',
+        'Čeština': 'Overall_Proficiency',
+    }
+    column_metadata['domain'] = column_metadata['criterion'].map(criterion_map)
+    unknown = column_metadata.loc[column_metadata['domain'].isna(), 'criterion'].unique().tolist()
+    if unknown:
+        raise ValueError(f'Unknown rating criteria in students.tsv: {unknown}')
+
+    raw.index.name = 'Rater'
+    df_ratings = (
+        raw.reset_index()
+        .melt(id_vars='Rater', var_name='column', value_name='score')
+        .merge(column_metadata[['column', 'Recording', 'domain']], on='column')
+        .pivot(index=['Rater', 'Recording'], columns='domain', values='score')
+        .reset_index()
+    )
+    df_ratings['Rater'] += 1
+    print(
+        f'Loaded Student Dataset: {df_ratings.Rater.nunique()} raters × '
+        f'{df_ratings.Recording.nunique()} recordings × 3 domains'
+    )
+    return df_ratings
+
+
+def load_expert_ratings(experts_tsv_candidates=None):
     experts_tsv_candidates = experts_tsv_candidates or [
         Path('experts.tsv'), Path('for_paper/2026/experts.tsv')
     ]
@@ -109,49 +136,51 @@ def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
     expert_means = expert_data.groupby('Recording_Key')[
         ['Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
     ].mean()
-    student_recordings_by_key = {
-        recording_key(recording): recording for recording in recording_ids
-    }
-    expert_recordings_by_key = (
+    expert_recordings = (
         expert_data[['Recording_Key', 'session id']]
         .drop_duplicates('Recording_Key')
         .set_index('Recording_Key')['session id']
     )
-    adult_scores = {}
-    full_exam_scores = {}
-    for key, scores in expert_means.iterrows():
-        recording = student_recordings_by_key.get(key, expert_recordings_by_key[key])
-        adult_scores[recording] = scores['Expert_Task2_Global_Percent']
-        full_exam_scores[recording] = scores['Expert_Full_Exam_Percent']
-    criterion_map = {
-        'Srozumitelnost': 'Comprehensibility',
-        'Přízvuk': 'Foreign_Accent',
-        'Čeština': 'Overall_Proficiency',
-    }
-    column_metadata['domain'] = column_metadata['criterion'].map(criterion_map)
-    unknown = column_metadata.loc[column_metadata['domain'].isna(), 'criterion'].unique().tolist()
-    if unknown:
-        raise ValueError(f'Unknown rating criteria in students.tsv: {unknown}')
-
-    raw.index.name = 'Rater'
-    df_ratings = (
-        raw.reset_index()
-        .melt(id_vars='Rater', var_name='column', value_name='score')
-        .merge(column_metadata[['column', 'Recording', 'domain']], on='column')
-        .pivot(index=['Rater', 'Recording'], columns='domain', values='score')
-        .reset_index()
-    )
-    df_ratings['Rater'] += 1
-    df_ratings['Adult_Score'] = df_ratings['Recording'].map(adult_scores)
-    df_ratings['Adult_Full_Exam_Score'] = df_ratings['Recording'].map(full_exam_scores)
-    matched_recordings = sum(recording in adult_scores for recording in recording_ids)
+    df_expert_ratings = expert_means.reset_index()
+    df_expert_ratings['Recording'] = df_expert_ratings['Recording_Key'].map(expert_recordings)
     print(
         f'Loaded Expert Dataset: {expert_data["expert id"].nunique()} experts × '
         f'{expert_data["session id"].nunique()} recordings × '
         f'Task 2/global: {len(EXPERT_SCORE_CRITERIA)} criteria '
         f'({expert_maximum} max points), full exam: {len(criteria)} criteria '
-        f'({full_exam_maximum} max points); '
-        f'{matched_recordings}/{len(recording_ids)} student recordings matched; '
+        f'({full_exam_maximum} max points)'
+    )
+    return df_expert_ratings
+
+
+def merge_ratings(df_student_ratings, df_expert_ratings):
+    student_recordings_by_key = {
+        recording_key(recording): recording
+        for recording in df_student_ratings['Recording'].drop_duplicates()
+    }
+    df_ratings = df_student_ratings.copy()
+    df_ratings['Recording_Key'] = df_ratings['Recording'].map(recording_key)
+    df_ratings = df_ratings.merge(
+        df_expert_ratings[
+            ['Recording_Key', 'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
+        ],
+        how='left',
+        on='Recording_Key',
+        validate='many_to_one',
+    ).drop(columns='Recording_Key')
+    df_ratings = df_ratings.rename(columns={
+        'Expert_Task2_Global_Percent': 'Adult_Score',
+        'Expert_Full_Exam_Percent': 'Adult_Full_Exam_Score',
+    })
+    adult_scores = {}
+    for row in df_expert_ratings.itertuples(index=False):
+        recording = student_recordings_by_key.get(row.Recording_Key, row.Recording)
+        adult_scores[recording] = row.Expert_Task2_Global_Percent
+    matched_recordings = sum(
+        recording in adult_scores for recording in student_recordings_by_key.values()
+    )
+    print(
+        f'{matched_recordings}/{len(student_recordings_by_key)} student recordings matched; '
         f'{len(adult_scores) - matched_recordings} expert-only recordings retained'
     )
     print(
@@ -159,6 +188,12 @@ def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
         f'{df_ratings.Recording.nunique()} recordings × 3 domains'
     )
     return df_ratings, adult_scores
+
+
+def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
+    df_student_ratings = load_student_ratings(tsv_candidates)
+    df_expert_ratings = load_expert_ratings(experts_tsv_candidates)
+    return merge_ratings(df_student_ratings, df_expert_ratings)
 
 
 def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs')):
