@@ -18,12 +18,27 @@ DOMAIN_LABELS = {
 }
 COLORS = ['#E69F00', '#56B4E9', '#009E73']
 RECORDING_KEY_ALIASES = {'A2-220919_03': 'A2-221205_01'}
-EXPERT_CRITERION_MAX = {
-    f'criterium {number}': maximum
-    for number, maximum in enumerate([2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1], start=1)
-}
+EXPERT_CRITERIA = [
+    'Personal info',
+    'Habits & events',
+    'Likes & abilities',
+    'Situation handling',
+    'Everyday functions',
+    'Asking',
+    'Opinioning',
+    'Interaction',
+    'Lexical range',
+    'Descriptive phrases',
+    'Syntax',
+    'Intelligible speech',
+    'Pronounciation',
+    'Cohesion',
+]
+EXPERT_CRITERION_MAX = dict(zip(
+    EXPERT_CRITERIA, [2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1]
+))
 EXPERT_SCORE_CRITERIA = [
-    f'criterium {number}' for number in [4, 5, 8, 9, 10, 11, 12, 13, 14]
+    EXPERT_CRITERIA[index - 1] for index in [4, 5, 8, 9, 10, 11, 12, 13, 14]
 ]
 
 
@@ -95,12 +110,28 @@ def load_expert_ratings(experts_tsv_candidates=None):
     required_columns = {'session id', 'expert id'}
     if not required_columns.issubset(expert_data.columns):
         raise ValueError('experts.tsv must contain session id and expert id columns')
-    criteria = [
+    numbered_criteria = [
         column for column in expert_data.columns
         if re.fullmatch(r'criterium\s+\d+', column, flags=re.IGNORECASE)
     ]
-    if set(criteria) != set(EXPERT_CRITERION_MAX):
-        raise ValueError(f'Expected 14 expert criteria in experts.tsv, found {len(criteria)}')
+    numbered_criterion_map = {
+        column: int(re.fullmatch(
+            r'criterium\s+(\d+)', column, flags=re.IGNORECASE
+        ).group(1))
+        for column in numbered_criteria
+    }
+    if (
+        len(numbered_criteria) != len(EXPERT_CRITERIA)
+        or set(numbered_criterion_map.values()) != set(range(1, 15))
+    ):
+        raise ValueError(
+            f'Expected 14 numbered expert criteria in experts.tsv, found {len(numbered_criteria)}'
+        )
+    expert_data = expert_data.rename(columns={
+        column: EXPERT_CRITERIA[number - 1]
+        for column, number in numbered_criterion_map.items()
+    })
+    criteria = EXPERT_CRITERIA
     expert_data[criteria] = expert_data[criteria].apply(pd.to_numeric, errors='raise')
     if expert_data[criteria].isna().any().any():
         raise ValueError('Expert criterion scores in experts.tsv must not be missing')
