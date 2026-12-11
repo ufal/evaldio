@@ -845,15 +845,16 @@ def parallel_panel_reliability_analysis(
     }
 
     def parallel_correlations(panel_a, panel_b, correlation):
-        function = stats.pearsonr
+        valid = np.ones(panel_a.shape[0], dtype=bool)
         if correlation == 'Spearman':
             panel_a = stats.rankdata(panel_a, axis=1)
             panel_b = stats.rankdata(panel_b, axis=1)
-            valid = (np.ptp(panel_a, axis=1) > 0) & (np.ptp(panel_b, axis=1) > 0)
-            correlations = np.full(panel_a.shape[0], np.nan)
-            if not valid.any():
-                return correlations
-            panel_a, panel_b = panel_a[valid], panel_b[valid]
+        valid &= (np.ptp(panel_a, axis=1) > 0) & (np.ptp(panel_b, axis=1) > 0)
+        correlations = np.full(panel_a.shape[0], np.nan)
+        if not valid.any():
+            return correlations
+        panel_a, panel_b = panel_a[valid], panel_b[valid]
+        function = stats.pearsonr
         try:
             values = function(panel_a, panel_b, axis=1).statistic
         except TypeError:
@@ -861,10 +862,8 @@ def parallel_panel_reliability_analysis(
                 function(panel_a_row, panel_b_row).statistic
                 for panel_a_row, panel_b_row in zip(panel_a, panel_b)
             ])
-        if correlation == 'Spearman':
-            correlations[valid] = values
-            return correlations
-        return values
+        correlations[valid] = values
+        return correlations
 
     rows = []
     for group_name, panel_sizes, ratings_by_recording in (
@@ -898,16 +897,20 @@ def parallel_panel_reliability_analysis(
                 values = parallel_correlations(panel_a, panel_b, correlation)
                 valid = values[np.isfinite(values)]
                 if not len(valid):
-                    raise ValueError(
-                        f'All {correlation.lower()} parallel-panel correlations '
-                        f'were undefined for {group_name.lower()} panel size {panel_size}'
+                    print(
+                        f'No defined {correlation.lower()} correlations for '
+                        f'{group_name.lower()} panel size {panel_size}; '
+                        'reporting undefined reliability'
                     )
-                lower, upper = np.percentile(valid, [2.5, 97.5])
+                    lower = upper = median = np.nan
+                else:
+                    lower, upper = np.percentile(valid, [2.5, 97.5])
+                    median = np.median(valid)
                 rows.append({
                     'Correlation': correlation,
                     'Rater Group': group_name,
                     'Panel Size': panel_size,
-                    'Median Reliability': np.median(valid),
+                    'Median Reliability': median,
                     '95% CI lower': lower,
                     '95% CI upper': upper,
                 })
@@ -934,15 +937,18 @@ def parallel_panel_reliability_analysis(
             values = parallel_correlations(panel_a, panel_b, 'Pearson')
             valid = values[np.isfinite(values)]
             if not len(valid):
-                raise ValueError(
-                    f'All Pearson parallel-panel correlations were undefined for '
-                    f'{domain} panel size {panel_size}'
+                print(
+                    f'No defined Pearson correlations for {domain} student '
+                    f'panel size {panel_size}; reporting undefined reliability'
                 )
-            lower, upper = np.percentile(valid, [2.5, 97.5])
+                lower = upper = median = np.nan
+            else:
+                lower, upper = np.percentile(valid, [2.5, 97.5])
+                median = np.median(valid)
             criterion_rows.append({
                 'Criterion': domain,
                 'Panel Size': panel_size,
-                'Median Reliability': np.median(valid),
+                'Median Reliability': median,
                 '95% CI lower': lower,
                 '95% CI upper': upper,
             })
@@ -985,15 +991,18 @@ def parallel_panel_reliability_analysis(
             values = parallel_correlations(panel_a, panel_b, 'Pearson')
             valid = values[np.isfinite(values)]
             if not len(valid):
-                raise ValueError(
-                    f'All expert Pearson correlations were undefined for '
-                    f'{measure} at panel size {panel_size}'
+                print(
+                    f'No defined Pearson correlations for expert measure {measure} '
+                    f'at panel size {panel_size}; reporting undefined reliability'
                 )
-            lower, upper = np.percentile(valid, [2.5, 97.5])
+                lower = upper = median = np.nan
+            else:
+                lower, upper = np.percentile(valid, [2.5, 97.5])
+                median = np.median(valid)
             expert_panel_rows.append({
                 'Measure': measure,
                 'Panel Size': panel_size,
-                'Median Reliability': np.median(valid),
+                'Median Reliability': median,
                 '95% CI lower': lower,
                 '95% CI upper': upper,
             })
