@@ -886,10 +886,17 @@ def parallel_panel_reliability_analysis(
                 f'm={matching_size} students to match (ratio {matching_size / 3:.1f}:1)'
             )
         elif not student_at_80.empty:
-            efficiency_note = (
-                f'k=3 experts: median r={expert_k3_reliability:.2f}; '
-                f'm={student_at_80.min()} students first reaches r ≥ 0.80'
-            )
+            if expert_k3_reliability >= 0.80:
+                efficiency_note = (
+                    f'k=3 experts: median r={expert_k3_reliability:.2f}; '
+                    f'no tested student size matches; m={student_at_80.min()} '
+                    'first reaches r ≥ 0.80'
+                )
+            else:
+                efficiency_note = (
+                    f'k=3 experts: median r={expert_k3_reliability:.2f}; '
+                    f'm={student_at_80.min()} students first reaches r ≥ 0.80'
+                )
         else:
             efficiency_note = (
                 f'k=3 experts: median r={expert_k3_reliability:.2f}; '
