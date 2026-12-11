@@ -949,6 +949,57 @@ def parallel_panel_reliability_analysis(
         median_reliability=('Median Reliability', 'median'),
     ).to_string(float_format=lambda value: f'{value:.3f}'))
 
+    expert_measure_columns = [
+        *EXPERT_CRITERIA,
+        'Expert_Task2_Global_Percent',
+        'Expert_Full_Exam_Percent',
+    ]
+    expert_panel_rows = []
+    for measure in expert_measure_columns:
+        measure_ratings = df_expert_ratings[['Recording', measure]].copy()
+        measure_ratings[measure] = pd.to_numeric(measure_ratings[measure], errors='raise')
+        if measure_ratings[measure].isna().any() or not np.isfinite(
+                measure_ratings[measure].to_numpy(dtype=float)).all():
+            raise ValueError(f'Expert ratings for {measure} must be complete and finite')
+        recordings = [
+            group[measure].to_numpy(dtype=float)
+            for _, group in measure_ratings.groupby('Recording', sort=True)
+        ]
+        if len(recordings) != 19 or min(map(len, recordings)) < max(expert_panel_sizes):
+            raise ValueError(
+                f'{measure} must have 19 recordings and enough assigned experts '
+                'for the requested panel sizes'
+            )
+        for panel_size in expert_panel_sizes:
+            panel_a = np.empty((n_sims, len(recordings)))
+            panel_b = np.empty_like(panel_a)
+            for recording_index, scores in enumerate(recordings):
+                samples_a = rng.integers(len(scores), size=(n_sims, panel_size))
+                samples_b = rng.integers(len(scores), size=(n_sims, panel_size))
+                panel_a[:, recording_index] = scores[samples_a].mean(axis=1)
+                panel_b[:, recording_index] = scores[samples_b].mean(axis=1)
+            values = parallel_correlations(panel_a, panel_b, 'Pearson')
+            valid = values[np.isfinite(values)]
+            if not len(valid):
+                raise ValueError(
+                    f'All expert Pearson correlations were undefined for '
+                    f'{measure} at panel size {panel_size}'
+                )
+            lower, upper = np.percentile(valid, [2.5, 97.5])
+            expert_panel_rows.append({
+                'Measure': measure,
+                'Panel Size': panel_size,
+                'Median Reliability': np.median(valid),
+                '95% CI lower': lower,
+                '95% CI upper': upper,
+            })
+    expert_criterion_result = pd.DataFrame(expert_panel_rows)
+    expert_criterion_labels = {
+        **{criterion: criterion for criterion in EXPERT_CRITERIA},
+        'Expert_Task2_Global_Percent': 'Task 2 + Global total (%)',
+        'Expert_Full_Exam_Percent': 'Full exam total (%)',
+    }
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1043,6 +1094,43 @@ def parallel_panel_reliability_analysis(
     fig.tight_layout()
     fig.savefig(
         output_dir / 'fig2_student_criteria_panel_size.png',
+        dpi=300, bbox_inches='tight',
+    )
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(13, 8))
+    colors = plt.get_cmap('tab20')(np.linspace(0, 1, len(expert_measure_columns)))
+    for measure, color in zip(expert_measure_columns, colors):
+        subset = expert_criterion_result[
+            expert_criterion_result['Measure'].eq(measure)
+        ]
+        is_total = measure in {
+            'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent'
+        }
+        ax.plot(
+            subset['Panel Size'], subset['Median Reliability'],
+            color=color, linewidth=2.8 if is_total else 1.5,
+            linestyle='--' if is_total else '-',
+            marker='o' if is_total else None,
+            label=expert_criterion_labels[measure],
+        )
+        ax.fill_between(
+            subset['Panel Size'], subset['95% CI lower'],
+            subset['95% CI upper'], color=color, alpha=0.07,
+        )
+    ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
+               label='Acceptable reliability (0.80)')
+    ax.axhline(0.90, color='#7F7F7F', linestyle=':', linewidth=1,
+               label='High precision (0.90)')
+    ax.set_xlabel('Expert Panel Size (k)')
+    ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
+    ax.set_xticks(expert_panel_sizes)
+    ax.set_ylim(0, 1)
+    ax.set_title('Expert parallel-panel reliability by criterion')
+    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
+    fig.tight_layout()
+    fig.savefig(
+        output_dir / 'fig2_expert_criteria_panel_size.png',
         dpi=300, bbox_inches='tight',
     )
     plt.close(fig)
