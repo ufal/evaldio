@@ -489,12 +489,15 @@ def expert_screening_and_profiles(
         index=False, float_format=lambda x: f'{x:.2f}'
     ))
 
-    colors = {
-        True: '#56B4E9',
-        False: '#D9D9D9',
-    }
     fig, axes = plt.subplots(1, 2, figsize=(16, 10), sharey=True)
     positions = np.arange(len(df_expert_recording_profiles))
+    all_scores = df_expert_ratings[list(score_columns.values())].to_numpy().ravel()
+    all_scores = all_scores[np.isfinite(all_scores)]
+    x_min = max(0, np.floor((all_scores.min() - 5) / 5) * 5)
+    x_max = min(100, np.ceil((all_scores.max() + 5) / 5) * 5)
+    if x_min == x_max:
+        x_min = max(0, x_min - 5)
+        x_max = min(100, x_max + 5)
     for ax, (label, column) in zip(axes, score_columns.items()):
         groups = [
             df_expert_ratings.loc[
@@ -506,10 +509,8 @@ def expert_screening_and_profiles(
             groups, vert=False, positions=positions, widths=0.62,
             patch_artist=True, showfliers=False
         )
-        for patch, shared in zip(
-            boxplot['boxes'], df_expert_recording_profiles['Shared with students']
-        ):
-            patch.set_facecolor(colors[bool(shared)])
+        for patch in boxplot['boxes']:
+            patch.set_facecolor('#D9D9D9')
             patch.set_edgecolor('#333333')
         rng = np.random.default_rng(42)
         for position, values in zip(positions, groups):
@@ -517,23 +518,16 @@ def expert_screening_and_profiles(
                 values, position + rng.uniform(-0.12, 0.12, len(values)),
                 color='#333333', s=16, alpha=0.65, zorder=3
             )
-        ax.set_xlim(0, 100)
+        ax.set_xlim(x_min, x_max)
+        ax.set_xticks(np.arange(x_min, x_max + 1, 5))
         ax.set_xlabel('Expert score (% of rubric maximum)')
         ax.set_title(label)
         ax.grid(axis='x', alpha=0.2)
-    axes[0].set_yticks(
-        positions, df_expert_recording_profiles['Recording'].astype(str)
-    )
-    axes[0].invert_yaxis()
-    from matplotlib.patches import Patch
-
-    fig.legend(
-        handles=[
-            Patch(facecolor=colors[True], edgecolor='#333333', label='Also rated by students'),
-            Patch(facecolor=colors[False], edgecolor='#333333', label='Expert-only recording'),
-        ],
-        loc='upper center', ncol=2
-    )
+    axes[0].set_yticks(positions, df_expert_recording_profiles['Recording'].astype(str))
+    for tick, shared in zip(
+        axes[0].get_yticklabels(), df_expert_recording_profiles['Shared with students']
+    ):
+        tick.set_fontweight('bold' if shared else 'normal')
     fig.suptitle('Expert total-score distributions across all recordings', y=0.99)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(
