@@ -823,16 +823,13 @@ def parallel_panel_reliability_analysis(
     ]
 
     def parallel_correlations(panel_a, panel_b):
-        centered_a = panel_a - panel_a.mean(axis=1, keepdims=True)
-        centered_b = panel_b - panel_b.mean(axis=1, keepdims=True)
-        numerator = np.sum(centered_a * centered_b, axis=1)
-        denominator = np.sqrt(
-            np.sum(centered_a ** 2, axis=1) * np.sum(centered_b ** 2, axis=1)
-        )
-        return np.divide(
-            numerator, denominator, out=np.full(numerator.shape, np.nan),
-            where=denominator > 0,
-        )
+        try:
+            return stats.pearsonr(panel_a, panel_b, axis=1).statistic
+        except TypeError:
+            return np.array([
+                stats.pearsonr(panel_a_row, panel_b_row).statistic
+                for panel_a_row, panel_b_row in zip(panel_a, panel_b)
+            ])
 
     rows = []
     for group_name, panel_sizes, ratings_by_recording in (
