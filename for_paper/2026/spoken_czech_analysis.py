@@ -912,6 +912,43 @@ def parallel_panel_reliability_analysis(
     print('Symmetric parallel-panel reliability summary:')
     print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
 
+    criterion_rows = []
+    for domain in DOMAINS:
+        criterion_wide = (
+            df_student_ratings
+            .pivot(index='Recording', columns='Rater', values=domain)
+            .reindex(index=student_wide.index, columns=student_wide.columns)
+        )
+        matrix = criterion_wide.to_numpy(dtype=float)
+        if not np.isfinite(matrix).all():
+            raise ValueError(f'Student {domain} ratings must be complete for every rater and recording')
+        for panel_size in student_panel_sizes:
+            samples_a = rng.integers(matrix.shape[1], size=(n_sims, panel_size))
+            samples_b = rng.integers(matrix.shape[1], size=(n_sims, panel_size))
+            panel_a = matrix[:, samples_a].mean(axis=2).T
+            panel_b = matrix[:, samples_b].mean(axis=2).T
+            values = parallel_correlations(panel_a, panel_b, 'Pearson')
+            valid = values[np.isfinite(values)]
+            if not len(valid):
+                raise ValueError(
+                    f'All Pearson parallel-panel correlations were undefined for '
+                    f'{domain} panel size {panel_size}'
+                )
+            lower, upper = np.percentile(valid, [2.5, 97.5])
+            criterion_rows.append({
+                'Criterion': domain,
+                'Panel Size': panel_size,
+                'Median Reliability': np.median(valid),
+                '95% CI lower': lower,
+                '95% CI upper': upper,
+            })
+    student_criterion_result = pd.DataFrame(criterion_rows)
+    print('Student parallel-panel reliability by criterion (Pearson):')
+    print(student_criterion_result.groupby('Criterion').agg(
+        panel_sizes=('Panel Size', 'count'),
+        median_reliability=('Median Reliability', 'median'),
+    ).to_string(float_format=lambda value: f'{value:.3f}'))
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -979,6 +1016,36 @@ def parallel_panel_reliability_analysis(
             dpi=300, bbox_inches='tight',
         )
         plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for domain, color in zip(DOMAINS, COLORS):
+        subset = student_criterion_result[
+            student_criterion_result['Criterion'].eq(domain)
+        ]
+        ax.plot(
+            subset['Panel Size'], subset['Median Reliability'],
+            color=color, linewidth=2, label=DOMAIN_LABELS[domain],
+        )
+        ax.fill_between(
+            subset['Panel Size'], subset['95% CI lower'],
+            subset['95% CI upper'], color=color, alpha=0.16,
+        )
+    ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
+               label='Acceptable reliability (0.80)')
+    ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
+               label='High precision (0.90)')
+    ax.set_xlabel('Student Panel Size (m)')
+    ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
+    ax.set_xlim(0, max(student_panel_sizes) + 3)
+    ax.set_ylim(0, 1)
+    ax.set_title('Student parallel-panel reliability by rating criterion')
+    ax.legend(loc='lower right')
+    fig.tight_layout()
+    fig.savefig(
+        output_dir / 'fig2_student_criteria_panel_size.png',
+        dpi=300, bbox_inches='tight',
+    )
+    plt.close(fig)
 
     for correlation in correlation_functions:
         correlation_result = result[result['Correlation'].eq(correlation)]
