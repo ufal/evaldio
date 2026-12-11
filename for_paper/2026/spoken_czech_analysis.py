@@ -1127,7 +1127,7 @@ def parallel_panel_reliability_analysis(
         )
         ax.fill_between(
             subset['Panel Size'], subset['95% CI lower'],
-            subset['95% CI upper'], color=color, alpha=0.07,
+            subset['95% CI upper'], color=color, alpha=0.22 if is_total else 0.07,
         )
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
