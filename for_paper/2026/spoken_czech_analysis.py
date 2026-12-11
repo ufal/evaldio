@@ -399,6 +399,143 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
     return df_rater_summary, df_screening_sensitivity, df_recording_profiles
 
 
+def expert_screening_and_profiles(
+    df_expert_ratings, df_student_ratings, output_dir=Path('outputs')
+):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    score_columns = {
+        'Task 2 + Global (% of maximum)': 'Expert_Task2_Global_Percent',
+        'Full exam (% of maximum)': 'Expert_Full_Exam_Percent',
+    }
+    expert_recordings = set(df_expert_ratings['Recording_Key'].dropna())
+    student_recordings = set(
+        df_student_ratings['Recording'].map(recording_key).dropna()
+    )
+    common_recordings = expert_recordings & student_recordings
+    print(
+        f'\nRecording samples: students={len(student_recordings)}, '
+        f'experts={len(expert_recordings)}, shared={len(common_recordings)}, '
+        f'expert-only={len(expert_recordings - student_recordings)}, '
+        f'union={len(expert_recordings | student_recordings)}'
+    )
+
+    expert_ids = df_expert_ratings['expert id'].drop_duplicates()
+    recording_keys = df_expert_ratings['Recording_Key'].drop_duplicates()
+    expected_cells = len(expert_ids) * len(recording_keys)
+    rater_rows = []
+    missing_cells = 0
+    for label, column in score_columns.items():
+        scores_by_expert = df_expert_ratings.pivot(
+            index='expert id', columns='Recording_Key', values=column
+        ).reindex(index=expert_ids, columns=recording_keys)
+        missing_cells += int(scores_by_expert.isna().sum().sum())
+        per_expert = pd.DataFrame({
+            'Mean': scores_by_expert.mean(axis=1),
+            'SD': scores_by_expert.std(axis=1, ddof=0),
+            'Range': scores_by_expert.max(axis=1) - scores_by_expert.min(axis=1),
+        })
+        for measure in per_expert.columns:
+            values = per_expert[measure].dropna()
+            rater_rows.append({
+                'Score': label,
+                'Measure': measure,
+                'Median across experts': values.median(),
+                'IQR across experts': values.quantile(0.75) - values.quantile(0.25),
+                'Zero-variance experts': int(per_expert['SD'].eq(0).sum())
+                if measure == 'SD' else np.nan,
+            })
+    print(
+        f'Expert total-score ratings: {missing_cells}/'
+        f'{expected_cells * len(score_columns)} missing cells across '
+        f'{len(expert_ids)} experts × {len(recording_keys)} recordings × '
+        f'{len(score_columns)} totals'
+    )
+    df_expert_rater_summary = pd.DataFrame(rater_rows)
+    print('\nExpert-level distributions across the full expert recording sample:')
+    print(df_expert_rater_summary.to_string(
+        index=False, float_format=lambda x: f'{x:.2f}'
+    ))
+
+    profile_rows = []
+    for recording_key_value, group in df_expert_ratings.groupby('Recording_Key'):
+        row = {
+            'Recording': group['Recording'].iloc[0],
+            'Recording_Key': recording_key_value,
+            'Shared with students': recording_key_value in common_recordings,
+            'Expert ratings': group['expert id'].nunique(),
+        }
+        for label, column in score_columns.items():
+            values = group[column].dropna()
+            row[f'{label} mean'] = values.mean()
+            row[f'{label} SD'] = values.std(ddof=1)
+            row[f'{label} median'] = values.median()
+            row[f'{label} IQR'] = values.quantile(0.75) - values.quantile(0.25)
+        profile_rows.append(row)
+    df_expert_recording_profiles = pd.DataFrame(profile_rows)
+    df_expert_recording_profiles = df_expert_recording_profiles.sort_values(
+        'Full exam (% of maximum) mean', ascending=False
+    ).reset_index(drop=True)
+    print('\nExpert recording profiles (all recordings, both score totals):')
+    print(df_expert_recording_profiles.drop(columns='Recording_Key').to_string(
+        index=False, float_format=lambda x: f'{x:.2f}'
+    ))
+
+    colors = {
+        True: '#56B4E9',
+        False: '#D9D9D9',
+    }
+    fig, axes = plt.subplots(1, 2, figsize=(16, 10), sharey=True)
+    positions = np.arange(len(df_expert_recording_profiles))
+    for ax, (label, column) in zip(axes, score_columns.items()):
+        groups = [
+            df_expert_ratings.loc[
+                df_expert_ratings['Recording_Key'].eq(recording_key_value), column
+            ].dropna().to_numpy()
+            for recording_key_value in df_expert_recording_profiles['Recording_Key']
+        ]
+        boxplot = ax.boxplot(
+            groups, vert=False, positions=positions, widths=0.62,
+            patch_artist=True, showfliers=False
+        )
+        for patch, shared in zip(
+            boxplot['boxes'], df_expert_recording_profiles['Shared with students']
+        ):
+            patch.set_facecolor(colors[bool(shared)])
+            patch.set_edgecolor('#333333')
+        rng = np.random.default_rng(42)
+        for position, values in zip(positions, groups):
+            ax.scatter(
+                values, position + rng.uniform(-0.12, 0.12, len(values)),
+                color='#333333', s=16, alpha=0.65, zorder=3
+            )
+        ax.set_xlim(0, 100)
+        ax.set_xlabel('Expert score (% of rubric maximum)')
+        ax.set_title(label)
+        ax.grid(axis='x', alpha=0.2)
+    axes[0].set_yticks(
+        positions, df_expert_recording_profiles['Recording'].astype(str)
+    )
+    axes[0].invert_yaxis()
+    from matplotlib.patches import Patch
+
+    fig.legend(
+        handles=[
+            Patch(facecolor=colors[True], edgecolor='#333333', label='Also rated by students'),
+            Patch(facecolor=colors[False], edgecolor='#333333', label='Expert-only recording'),
+        ],
+        loc='upper center', ncol=2
+    )
+    fig.suptitle('Expert total-score distributions across all recordings', y=0.99)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(
+        output_dir / 'fig_expert_recording_profiles.png',
+        dpi=150, bbox_inches='tight'
+    )
+    plt.close(fig)
+    return df_expert_rater_summary, df_expert_recording_profiles
+
+
 def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
     z_rows = []
     for domain in DOMAINS:
