@@ -33,7 +33,7 @@ EXPERT_CRITERIA = [
         ('Global', 'Descriptive phrases'),
         ('Global', 'Syntax'),
         ('Global', 'Intelligible speech'),
-        ('Global', 'Pronounciation'),
+        ('Global', 'Pronunciation'),
         ('Global', 'Cohesion'),
     ]
 ]
@@ -43,6 +43,10 @@ EXPERT_CRITERION_MAX = dict(zip(
 EXPERT_SCORE_CRITERIA = [
     EXPERT_CRITERIA[index - 1] for index in [4, 5, 8, 9, 10, 11, 12, 13, 14]
 ]
+EXPERT_CRITERION_SCOPE = {c: c.split(':', 1)[0] for c in EXPERT_CRITERIA}
+EXPERT_TASK_CRITERIA = [c for c in EXPERT_CRITERIA if not c.startswith('Global:')]
+EXPERT_GLOBAL_CRITERIA = [c for c in EXPERT_CRITERIA if c.startswith('Global:')]
+EXPERT_TASK2_ONLY_CRITERIA = [c for c in EXPERT_CRITERIA if c.startswith('Task2:')]
 
 
 def recording_key(recording):
@@ -94,6 +98,7 @@ def load_student_ratings(tsv_candidates=None):
         .reset_index()
     )
     df_ratings['Rater'] += 1
+    df_ratings.attrs['recording_order'] = recording_ids
     print(
         f'Loaded Student Dataset: {df_ratings.Rater.nunique()} raters × '
         f'{df_ratings.Recording.nunique()} recordings × 3 domains'
@@ -161,11 +166,25 @@ def load_expert_ratings(experts_tsv_candidates=None):
         raise ValueError('Could not identify all recording IDs in experts.tsv')
     expert_maximum = sum(EXPERT_CRITERION_MAX[criterion] for criterion in EXPERT_SCORE_CRITERIA)
     full_exam_maximum = sum(EXPERT_CRITERION_MAX.values())
+    task_only_maximum = sum(EXPERT_CRITERION_MAX[criterion] for criterion in EXPERT_TASK_CRITERIA)
+    global_only_maximum = sum(EXPERT_CRITERION_MAX[criterion] for criterion in EXPERT_GLOBAL_CRITERIA)
+    task2_only_maximum = sum(EXPERT_CRITERION_MAX[criterion] for criterion in EXPERT_TASK2_ONLY_CRITERIA)
+    expert_data['Expert_Task2_Global_Total'] = expert_data[EXPERT_SCORE_CRITERIA].sum(axis=1)
+    expert_data['Expert_Full_Exam_Total'] = expert_data[criteria].sum(axis=1)
     expert_data['Expert_Task2_Global_Percent'] = (
-        expert_data[EXPERT_SCORE_CRITERIA].sum(axis=1) / expert_maximum * 100
+        expert_data['Expert_Task2_Global_Total'] / expert_maximum * 100
     )
     expert_data['Expert_Full_Exam_Percent'] = (
-        expert_data[criteria].sum(axis=1) / full_exam_maximum * 100
+        expert_data['Expert_Full_Exam_Total'] / full_exam_maximum * 100
+    )
+    expert_data['Expert_Task_Only_Percent'] = (
+        expert_data[EXPERT_TASK_CRITERIA].sum(axis=1) / task_only_maximum * 100
+    )
+    expert_data['Expert_Global_Only_Percent'] = (
+        expert_data[EXPERT_GLOBAL_CRITERIA].sum(axis=1) / global_only_maximum * 100
+    )
+    expert_data['Expert_Task2_Only_Percent'] = (
+        expert_data[EXPERT_TASK2_ONLY_CRITERIA].sum(axis=1) / task2_only_maximum * 100
     )
     expert_data['Recording'] = expert_data['session id']
     print(
@@ -207,6 +226,7 @@ def merge_ratings(df_student_ratings, df_expert_ratings):
         'Expert_Task2_Global_Percent': 'Adult_Score',
         'Expert_Full_Exam_Percent': 'Adult_Full_Exam_Score',
     })
+    df_ratings.attrs['recording_order'] = df_student_ratings.attrs.get('recording_order')
     adult_scores = {}
     for row in expert_means.itertuples(index=False):
         recording = student_recordings_by_key.get(row.Recording_Key, row.Recording)
@@ -231,7 +251,44 @@ def load_ratings(tsv_candidates=None, experts_tsv_candidates=None):
     return merge_ratings(df_student_ratings, df_expert_ratings)
 
 
-def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs')):
+def build_recording_label_map(df_student_ratings, df_expert_ratings):
+    """Map real recording identifiers and keys to anonymized labels R1..R18."""
+    student_order = df_student_ratings.attrs.get('recording_order')
+    if not student_order:
+        student_order = df_student_ratings['Recording'].drop_duplicates().tolist()
+    label_map = {}
+    for index, recording in enumerate(student_order, start=1):
+        label = f'R{index}'
+        label_map[recording] = label
+        key = recording_key(recording)
+        if key:
+            label_map[key] = label
+    next_index = len(student_order) + 1
+    expert_keys = sorted(df_expert_ratings['Recording_Key'].dropna().unique().tolist())
+    for key in expert_keys:
+        if key not in label_map:
+            label = f'R{next_index}'
+            label_map[key] = label
+            next_index += 1
+    for row in df_expert_ratings[['Recording_Key', 'session id', 'Recording']].drop_duplicates().itertuples(index=False):
+        label = label_map.get(row.Recording_Key)
+        if label:
+            label_map[row._1] = label
+            label_map[row.Recording] = label
+    return label_map
+
+
+def format_recording_label(recording, label_map=None):
+    """Return anonymized recording label when label_map is supplied."""
+    if not label_map:
+        return str(recording)
+    if recording in label_map:
+        return label_map[recording]
+    key = recording_key(recording)
+    return label_map.get(key, str(recording))
+
+
+def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'), label_map=None):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     n_raters = df_ratings['Rater'].nunique()
@@ -343,10 +400,16 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
         [adult_scores.get(recording, np.nan) for recording in df_table1.index]
     )
     df_table1 = df_table1.reindex(ordering)
+    df_table1_display = df_table1.copy()
+    df_table1_display.index = [format_recording_label(r, label_map) for r in df_table1_display.index]
+    df_profiles_display = df_recording_profiles.copy()
+    df_profiles_display['Recording'] = df_profiles_display['Recording'].map(
+        lambda r: format_recording_label(r, label_map)
+    )
     print('\nTable 1: Recording overview (expert percentages with and without Task 1/3):')
-    print(df_table1.to_string(float_format=lambda x: f'{x:.2f}'))
+    print(df_table1_display.to_string(float_format=lambda x: f'{x:.2f}'))
     print('\nRecording-level profiles (expert percentages with and without Task 1/3):')
-    print(df_recording_profiles.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    print(df_profiles_display.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
     fig, axes = plt.subplots(1, 3, figsize=(18, 7), sharey=True)
     for ax, domain, color in zip(axes, DOMAINS, COLORS):
@@ -368,7 +431,7 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
         ax.set_xticks(range(1, 11))
         ax.set_xlabel('Student rating (1–10)')
         ax.set_title(DOMAIN_LABELS[domain])
-        ax.set_yticks(positions, [str(recording) for recording in ordering])
+        ax.set_yticks(positions, [format_recording_label(recording, label_map) for recording in ordering])
         expert_ax = ax.twiny()
         expert_ax.set_xlim(0, 100)
         expert_points = [
@@ -448,12 +511,12 @@ def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
     return df_disagreement
 
 
-def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('outputs')):
+def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('outputs'), label_map=None):
     means = df_ratings.groupby('Recording')[DOMAINS].mean()
     means['Adult expert'] = means.index.map(adult_scores)
     ranks = means[DOMAINS].rank(ascending=False, method='average')
     df_rank_divergence = pd.DataFrame({
-        'Recording': ranks.index,
+        'Recording': [format_recording_label(r, label_map) for r in ranks.index],
         'Foreign accent rank': ranks['Foreign_Accent'].to_numpy(),
         'Comprehensibility rank': ranks['Comprehensibility'].to_numpy(),
         'Accent–comprehensibility rank gap': (
@@ -550,7 +613,7 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
     x_positions = np.arange(len(plot_order))
     for recording, row in standardized.iterrows():
         ax.plot(x_positions, row[plot_order].to_numpy(dtype=float), marker='o', alpha=0.8,
-                label=str(recording))
+                label=format_recording_label(recording, label_map))
     ax.set_xticks(x_positions, [DOMAIN_LABELS.get(name, name) for name in plot_order])
     ax.set_ylabel('Standardized recording-level score')
     ax.set_title('Student–expert profiles across the eight recordings')
@@ -836,13 +899,16 @@ def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
     return result
 
 
-def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
-    grouped = df_ratings.groupby('Recording').agg({
+def scale_equating_analysis(df_ratings, output_dir=Path('outputs'), label_map=None):
+    agg_spec = {
         'Overall_Proficiency': 'mean',
         'Comprehensibility': 'mean',
         'Foreign_Accent': 'mean',
         'Adult_Score': 'first',
-    }).reset_index()
+    }
+    if 'Adult_Full_Exam_Score' in df_ratings.columns:
+        agg_spec['Adult_Full_Exam_Score'] = 'first'
+    grouped = df_ratings.groupby('Recording').agg(agg_spec).reset_index()
     grouped = grouped.dropna(subset=['Adult_Score']).copy()
     if len(grouped) < 2:
         raise ValueError('Scale equating requires at least two recordings with expert scores')
@@ -860,6 +926,16 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
     print(f'Adult score (%) = {slope:.2f} × Student score + {intercept:.2f}')
     print(f'Bland–Altman bias = {bias:.2f}%; 95% limits = [{lower:.2f}%, {upper:.2f}%]')
     print(f'CCE A2 60% threshold maps to student score {cutoff_student:.2f}/10')
+    if 'Adult_Full_Exam_Score' in grouped.columns and grouped['Adult_Full_Exam_Score'].notna().sum() >= 2:
+        fe_slope, fe_intercept, fe_r, fe_p, _ = stats.linregress(
+            grouped['Overall_Proficiency'], grouped['Adult_Full_Exam_Score']
+        )
+        fe_bias = (grouped['Adult_Full_Exam_Score'] - grouped['Student_Prof_Pct']).mean()
+        print(
+            f'Full-exam comparison (23 max pts): Pearson r = {fe_r:.3f} (p = {fe_p:.4f}), '
+            f'Adult (%) = {fe_slope:.2f} × Student + {fe_intercept:.2f}, '
+            f'Bland–Altman bias = {fe_bias:.2f}%'
+        )
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
     ax1.scatter(grouped['Overall_Proficiency'], grouped['Adult_Score'],
@@ -872,7 +948,7 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
     ax1.axvline(cutoff_student, color='#E69F00', linestyle=':',
                 label=f'Student cutoff ({cutoff_student:.2f}/10)')
     for _, row in grouped.iterrows():
-        ax1.annotate(str(row['Recording']), (row['Overall_Proficiency'], row['Adult_Score']),
+        ax1.annotate(format_recording_label(row['Recording'], label_map), (row['Overall_Proficiency'], row['Adult_Score']),
                      xytext=(5, 5), textcoords='offset points', fontsize=8)
     ax1.set_xlabel('Student proficiency rating (1–10)')
     ax1.set_ylabel('Adult expert assessment (0–100%)')
@@ -883,7 +959,7 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
     ax2.axhline(upper, color='#7F7F7F', linestyle='--', label=f'+1.96 SD ({upper:.1f}%)')
     ax2.axhline(lower, color='#7F7F7F', linestyle='--', label=f'-1.96 SD ({lower:.1f}%)')
     for _, row in grouped.iterrows():
-        ax2.annotate(str(row['Recording']), (row['Mean_Score'], row['Diff_Adult_minus_Student']),
+        ax2.annotate(format_recording_label(row['Recording'], label_map), (row['Mean_Score'], row['Diff_Adult_minus_Student']),
                      xytext=(5, 5), textcoords='offset points', fontsize=8)
     ax2.set_xlabel('Mean of adult and student rescaled scores (%)')
     ax2.set_ylabel('Difference (adult % - student %)')
@@ -894,3 +970,784 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
     fig.savefig(output_dir / 'fig4_scale_equating_bland_altman.png', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return grouped
+
+
+
+def pairwise_exact_agreement(matrix):
+    """Compute pairwise exact agreement fraction across raters sharing each target."""
+    matrix = np.asarray(matrix, dtype=float)
+    agree, total = 0, 0
+    for row in matrix:
+        vals = row[np.isfinite(row)]
+        n = len(vals)
+        if n < 2:
+            continue
+        for i in range(n):
+            for j in range(i + 1, n):
+                total += 1
+                if vals[i] == vals[j]:
+                    agree += 1
+    return agree / total if total else np.nan
+
+
+def cronbach_alpha(df_items):
+    """Compute Cronbach's alpha for a DataFrame of item columns."""
+    clean = df_items.dropna()
+    k = clean.shape[1]
+    if k < 2 or len(clean) < 2:
+        return np.nan
+    values = clean.to_numpy(dtype=float)
+    item_vars = values.var(axis=0, ddof=1)
+    tot_var = values.sum(axis=1).var(ddof=1)
+    if tot_var <= 0:
+        return np.nan
+    return float((k / (k - 1)) * (1 - item_vars.sum() / tot_var))
+
+
+def _label_sort_key(label):
+    match = re.fullmatch(r'R(\d+)', str(label))
+    return (0, int(match.group(1))) if match else (1, str(label))
+
+
+def _safe_interval_alpha(matrix):
+    matrix = np.asarray(matrix, dtype=float)
+    values = matrix[np.isfinite(matrix)]
+    if values.size < 2 or np.unique(values).size < 2:
+        return np.nan
+    return float(krippendorff.alpha(reliability_data=matrix.T, level_of_measurement='interval'))
+
+
+def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_dir=Path('outputs')):
+    """Summarize raw expert rubric distributions, ceiling rates, and agreement per criterion."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    student_keys = None
+    if df_student_ratings is not None:
+        student_keys = set(df_student_ratings['Recording'].map(recording_key).dropna())
+
+    e1_mask = df_expert_ratings['expert id'].eq(1)
+    other_mask = ~e1_mask
+    n_e1 = int(e1_mask.sum())
+    n_other = int(other_mask.sum())
+    rec_means_all = df_expert_ratings.groupby('Recording_Key')[EXPERT_CRITERIA].mean()
+    rec_means_student = (
+        df_expert_ratings[df_expert_ratings['Recording_Key'].isin(student_keys)]
+        .groupby('Recording_Key')[EXPERT_CRITERIA]
+        .mean()
+        if student_keys
+        else None
+    )
+
+    rows = []
+    for criterion in EXPERT_CRITERIA:
+        maximum = EXPERT_CRITERION_MAX[criterion]
+        values = df_expert_ratings[criterion]
+        counts = values.astype(int).value_counts().sort_index().to_dict()
+        counts_str = ', '.join(f'{score}:{cnt}' for score, cnt in counts.items())
+        mat_all = df_expert_ratings.pivot_table(
+            index='Recording_Key', columns='expert id', values=criterion
+        ).to_numpy(dtype=float)
+        mat_no1 = df_expert_ratings.loc[other_mask].pivot_table(
+            index='Recording_Key', columns='expert id', values=criterion
+        ).to_numpy(dtype=float)
+
+        rows.append({
+            'Criterion': criterion,
+            'Scope': EXPERT_CRITERION_SCOPE[criterion],
+            'Max': maximum,
+            'Mean': float(values.mean()),
+            'SD': float(values.std(ddof=1)),
+            '% at max': float(values.eq(maximum).mean() * 100),
+            'Score counts': counts_str,
+            f'E1 non-max (/{n_e1})': int(df_expert_ratings.loc[e1_mask, criterion].lt(maximum).sum()),
+            f'Others non-max (/{n_other})': int(df_expert_ratings.loc[other_mask, criterion].lt(maximum).sum()),
+            'Exact agr (all)': pairwise_exact_agreement(mat_all),
+            'Exact agr (excl E1)': pairwise_exact_agreement(mat_no1),
+            'Alpha ord (all)': krippendorff_alpha_ordinal(mat_all),
+            'Alpha ord (excl E1)': krippendorff_alpha_ordinal(mat_no1),
+            'Rec-mean SD (18)': float(rec_means_all[criterion].std(ddof=1)),
+            'Rec-mean SD (8 student)': (
+                float(rec_means_student[criterion].std(ddof=1))
+                if rec_means_student is not None
+                else np.nan
+            ),
+        })
+
+    df_summary = pd.DataFrame(rows)
+    print('Expert criterion summary (all 91 ratings across 18 recordings, 11 experts):')
+    print(df_summary.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    scope_colors = {
+        'Task1': '#56B4E9',
+        'Task2': '#009E73',
+        'Task3': '#CC79A7',
+        'Global': '#E69F00',
+    }
+    e1_col = f'E1 non-max (/{n_e1})'
+    other_col = f'Others non-max (/{n_other})'
+    plot_df = df_summary.iloc[::-1].reset_index(drop=True)
+    y = np.arange(len(plot_df))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6.5), sharey=True)
+    bar_colors = [scope_colors[s] for s in plot_df['Scope']]
+    ax1.barh(y, plot_df['% at max'], color=bar_colors, alpha=0.88, edgecolor='white')
+    ax1.axvline(90, color='#D55E00', linestyle='--', linewidth=1.2, label='90% ceiling reference')
+    for idx, row in plot_df.iterrows():
+        tag = ''
+        if row['% at max'] == 100.0:
+            tag = ' (const.)'
+        elif row[other_col] == 0 and row[e1_col] > 0:
+            tag = ' (E1 only)'
+        ax1.text(
+            min(row['% at max'] + 1.0, 101.0), idx,
+            f"{row['% at max']:.1f}%{tag}", va='center', ha='left', fontsize=8.5
+        )
+    ax1.set_xlim(0, 126)
+    ax1.set_yticks(y, plot_df['Criterion'])
+    ax1.set_xlabel('Ratings at rubric maximum (%)')
+    ax1.set_title('Ceiling rates across expert criteria')
+    from matplotlib.patches import Patch
+    legend_handles = [Patch(color=c, label=s) for s, c in scope_colors.items()]
+    ax1.legend(handles=legend_handles, loc='lower left', fontsize=8.5, ncol=2)
+
+    height = 0.36
+    ax2.barh(
+        y + height / 2, plot_df['Exact agr (all)'], height=height,
+        color='#4C72B0', alpha=0.88, label='Pairwise exact agreement'
+    )
+    alpha_vals = plot_df['Alpha ord (all)'].to_numpy(dtype=float)
+    valid_alpha = np.isfinite(alpha_vals)
+    ax2.barh(
+        y[valid_alpha] - height / 2, alpha_vals[valid_alpha], height=height,
+        color='#D55E00', alpha=0.88, label="Ordinal Krippendorff's alpha"
+    )
+    for idx, val in enumerate(alpha_vals):
+        if np.isfinite(val):
+            ax2.text(
+                max(val, 0) + 0.015, idx - height / 2, f'{val:.2f}',
+                va='center', ha='left', fontsize=8
+            )
+        else:
+            ax2.text(0.015, idx - height / 2, 'const. (NaN)', va='center', ha='left', fontsize=8, color='#555555')
+    ax2.axvline(0, color='#333333', linewidth=0.9)
+    ax2.set_xlim(-0.15, 1.15)
+    ax2.set_xlabel('Agreement coefficient')
+    ax2.set_title('Exact agreement vs. chance-corrected alpha (ceiling paradox)')
+    ax2.legend(loc='lower right', fontsize=8.5)
+
+    fig.suptitle('Expert Rubric Criteria: Ceiling Effects and Inter-Rater Agreement (N = 18 recordings)', y=1.01)
+    fig.tight_layout()
+    fig.savefig(output_dir / 'fig_expert_1_criterion_distributions.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_summary
+
+
+def expert_rater_and_agreement_analysis(
+    df_expert_ratings, df_student_ratings=None, label_map=None, output_dir=Path('outputs')
+):
+    """Analyze expert strictness in the incomplete design, total-score alpha, and recording profiles."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    student_keys = (
+        set(df_student_ratings['Recording'].map(recording_key).dropna())
+        if df_student_ratings is not None
+        else set()
+    )
+
+    rec_means_full = df_expert_ratings.groupby('Recording_Key')['Expert_Full_Exam_Percent'].mean()
+    outlier_key = str(rec_means_full.idxmin())
+    outlier_label = format_recording_label(outlier_key, label_map)
+
+    nonmax_per_row = sum(
+        df_expert_ratings[c].lt(EXPERT_CRITERION_MAX[c]).astype(int) for c in EXPERT_CRITERIA
+    )
+    df_work = df_expert_ratings.copy()
+    df_work['Nonmax_criteria'] = nonmax_per_row
+
+    peer_diffs_full = pd.Series(index=df_work.index, dtype=float)
+    peer_diffs_t2g = pd.Series(index=df_work.index, dtype=float)
+    for rec_key, grp in df_work.groupby('Recording_Key'):
+        for idx, row in grp.iterrows():
+            peers = grp[grp['expert id'].ne(row['expert id'])]
+            if not peers.empty:
+                peer_diffs_full.loc[idx] = row['Expert_Full_Exam_Total'] - peers['Expert_Full_Exam_Total'].mean()
+                peer_diffs_t2g.loc[idx] = row['Expert_Task2_Global_Total'] - peers['Expert_Task2_Global_Total'].mean()
+    df_work['Peer_diff_full'] = peer_diffs_full
+    df_work['Peer_diff_t2g'] = peer_diffs_t2g
+
+    strict_rows = []
+    for expert_id, grp in df_work.groupby('expert id'):
+        strict_rows.append({
+            'Expert ID': int(expert_id),
+            'N recordings': len(grp),
+            'Mean Full Exam (/23)': float(grp['Expert_Full_Exam_Total'].mean()),
+            'Mean Task2+Global (/14)': float(grp['Expert_Task2_Global_Total'].mean()),
+            'Peer-adj diff Full (/23)': float(grp['Peer_diff_full'].mean()),
+            'Peer-adj diff T2+G (/14)': float(grp['Peer_diff_t2g'].mean()),
+            'Mean non-max criteria/rec': float(grp['Nonmax_criteria'].mean()),
+        })
+    df_expert_strictness = (
+        pd.DataFrame(strict_rows)
+        .sort_values('Peer-adj diff Full (/23)')
+        .reset_index(drop=True)
+    )
+
+    subsets = [
+        ('All 18 recordings', df_work),
+        ('All 18 (excl. Expert 1)', df_work[df_work['expert id'].ne(1)]),
+        (f'17 recordings (excl. {outlier_label})', df_work[df_work['Recording_Key'].ne(outlier_key)]),
+        (
+            f'17 recordings (excl. {outlier_label} & E1)',
+            df_work[df_work['Recording_Key'].ne(outlier_key) & df_work['expert id'].ne(1)],
+        ),
+    ]
+    if student_keys:
+        subsets.extend([
+            ('8 student-rated recordings', df_work[df_work['Recording_Key'].isin(student_keys)]),
+            (
+                '8 student-rated (excl. Expert 1)',
+                df_work[df_work['Recording_Key'].isin(student_keys) & df_work['expert id'].ne(1)],
+            ),
+        ])
+
+    agree_rows = []
+    for subset_label, sub in subsets:
+        for score_label, col in [
+            ('Task 2 + Global (%)', 'Expert_Task2_Global_Percent'),
+            ('Full Exam (%)', 'Expert_Full_Exam_Percent'),
+        ]:
+            mat = sub.pivot_table(index='Recording_Key', columns='expert id', values=col).to_numpy(dtype=float)
+            agree_rows.append({
+                'Score': score_label,
+                'Subset': subset_label,
+                'N recordings': int(sub['Recording_Key'].nunique()),
+                'N ratings': int(len(sub)),
+                'Krippendorff alpha (ordinal)': krippendorff_alpha_ordinal(mat),
+                'Krippendorff alpha (interval)': _safe_interval_alpha(mat),
+            })
+    df_total_agreement = pd.DataFrame(agree_rows)
+
+    rec_rows = []
+    for rec_key, grp in df_work.groupby('Recording_Key'):
+        e1_rows = grp[grp['expert id'].eq(1)]
+        peer_rows = grp[grp['expert id'].ne(1)]
+        rec_rows.append({
+            'Recording': format_recording_label(rec_key, label_map),
+            'In student set': rec_key in student_keys if student_keys else False,
+            'N experts': len(grp),
+            'Full Exam % mean': float(grp['Expert_Full_Exam_Percent'].mean()),
+            'Full Exam % SD': float(grp['Expert_Full_Exam_Percent'].std(ddof=1)),
+            'Task2+Global % mean': float(grp['Expert_Task2_Global_Percent'].mean()),
+            'Task2+Global % SD': float(grp['Expert_Task2_Global_Percent'].std(ddof=1)),
+            'Expert 1 Full (/23)': float(e1_rows['Expert_Full_Exam_Total'].iloc[0]) if not e1_rows.empty else np.nan,
+            'Peers mean Full (/23)': float(peer_rows['Expert_Full_Exam_Total'].mean()) if not peer_rows.empty else np.nan,
+        })
+    df_expert_recording_profiles = pd.DataFrame(rec_rows)
+    df_expert_recording_profiles = df_expert_recording_profiles.iloc[
+        sorted(range(len(df_expert_recording_profiles)),
+               key=lambda idx: _label_sort_key(df_expert_recording_profiles.loc[idx, 'Recording']))
+    ].reset_index(drop=True)
+
+    print('Expert strictness across 11 raters (peer-adjusted vs. same-recording experts):')
+    print(df_expert_strictness.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    print('\nExpert total-score inter-rater reliability (Krippendorff alpha):')
+    print(df_total_agreement.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    print('\nRecording-level expert profiles (R1–R8 = student-rated; R9–R18 = expert-only):')
+    print(df_expert_recording_profiles.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+    strict_plot = df_expert_strictness.iloc[::-1].reset_index(drop=True)
+    y_exp = np.arange(len(strict_plot))
+    colors_exp = ['#D55E00' if val < 0 else '#009E73' for val in strict_plot['Peer-adj diff Full (/23)']]
+    ax1.barh(y_exp, strict_plot['Peer-adj diff Full (/23)'], color=colors_exp, alpha=0.88)
+    ax1.axvline(0, color='#333333', linewidth=1.0)
+    for idx, row in strict_plot.iterrows():
+        val = row['Peer-adj diff Full (/23)']
+        offset = -0.08 if val < 0 else 0.08
+        ha = 'right' if val < 0 else 'left'
+        ax1.text(val + offset, idx, f"{val:+.2f} (n={int(row['N recordings'])})", va='center', ha=ha, fontsize=8.5)
+    ax1.set_yticks(y_exp, [f"Expert {int(eid)}" for eid in strict_plot['Expert ID']])
+    xlim_pad = max(strict_plot['Peer-adj diff Full (/23)'].abs().max() * 1.45, 2.5)
+    ax1.set_xlim(-xlim_pad, xlim_pad)
+    ax1.set_xlabel('Mean Full Exam difference vs. same-recording peers (points / 23)')
+    ax1.set_title('Expert strictness vs. leniency (incomplete design)')
+
+    ordered_recs = (
+        df_expert_recording_profiles.sort_values(['Task2+Global % mean', 'Full Exam % mean'])
+        .reset_index(drop=True)
+    )
+    y_rec = np.arange(len(ordered_recs))
+    label_to_key = {
+        format_recording_label(k, label_map): k
+        for k in df_work['Recording_Key'].unique()
+    }
+    for idx, row in ordered_recs.iterrows():
+        rec_key = label_to_key[row['Recording']]
+        grp = df_work[df_work['Recording_Key'].eq(rec_key)]
+        e1 = grp[grp['expert id'].eq(1)]['Expert_Task2_Global_Percent'].to_numpy(dtype=float)
+        peers = grp[grp['expert id'].ne(1)]['Expert_Task2_Global_Percent'].to_numpy(dtype=float)
+        ax2.scatter(peers, np.full_like(peers, idx, dtype=float), color='#7F7F7F', alpha=0.75, s=36, zorder=3)
+        if len(e1):
+            ax2.scatter(e1, np.full_like(e1, idx, dtype=float), color='#D55E00', marker='^', s=55, zorder=4)
+        ax2.scatter(
+            [row['Task2+Global % mean']], [idx],
+            color='#0072B2' if row['In student set'] else '#222222',
+            marker='D', s=44, zorder=5
+        )
+    y_labels = [
+        f"{row['Recording']} *" if row['In student set'] else row['Recording']
+        for _, row in ordered_recs.iterrows()
+    ]
+    ax2.set_yticks(y_rec, y_labels)
+    ax2.set_xlim(25, 105)
+    ax2.set_xlabel('Expert Task 2 + Global score (% of 14 max points)')
+    ax2.set_title('Expert scores across all 18 recordings (* = student-rated)')
+    from matplotlib.lines import Line2D
+    ax2.legend(
+        handles=[
+            Line2D([0], [0], color='#7F7F7F', marker='o', linestyle='none', label='Experts 2–11'),
+            Line2D([0], [0], color='#D55E00', marker='^', linestyle='none', label='Expert 1'),
+            Line2D([0], [0], color='#0072B2', marker='D', linestyle='none', label='Mean (student-rated)'),
+            Line2D([0], [0], color='#222222', marker='D', linestyle='none', label='Mean (expert-only)'),
+        ],
+        loc='lower left', fontsize=8
+    )
+
+    fig.suptitle('Expert Rater Calibration and Recording-Level Score Distributions', y=1.01)
+    fig.tight_layout()
+    fig.savefig(output_dir / 'fig_expert_2_rater_strictness_and_recordings.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_expert_strictness, df_total_agreement, df_expert_recording_profiles
+
+
+def _criterion_contributions(df_sub, criteria_list):
+    """Compute variance shares, corrected item-total correlations, alpha-if-deleted, and LOCO rank rho."""
+    X = df_sub[criteria_list].to_numpy(dtype=float)
+    total = X.sum(axis=1)
+    var_total = total.var(ddof=0)
+    rec_means_items = df_sub.groupby('Recording_Key')[criteria_list].mean()
+    rec_total = rec_means_items.sum(axis=1)
+    base_alpha = cronbach_alpha(df_sub[criteria_list])
+
+    rows = []
+    for idx, criterion in enumerate(criteria_list):
+        col = X[:, idx]
+        rest = total - col
+        if col.std(ddof=0) > 0 and var_total > 0:
+            cov_it = np.mean((col - col.mean()) * (total - total.mean()))
+            var_share = float(cov_it / var_total * 100)
+            corr_r = float(stats.pearsonr(col, rest).statistic) if rest.std(ddof=0) > 0 else np.nan
+            corr_rho = float(stats.spearmanr(col, rest).statistic) if rest.std(ddof=0) > 0 else np.nan
+        else:
+            var_share = 0.0
+            corr_r = np.nan
+            corr_rho = np.nan
+        remaining = [c for c in criteria_list if c != criterion]
+        alpha_del = cronbach_alpha(df_sub[remaining])
+        rec_rest = rec_total - rec_means_items[criterion]
+        loco_rho = (
+            float(stats.spearmanr(rec_total, rec_rest).statistic)
+            if rec_rest.std(ddof=0) > 0 and rec_total.std(ddof=0) > 0
+            else np.nan
+        )
+        rows.append({
+            'Criterion': criterion,
+            'Var share (%)': var_share,
+            'Item-total r': corr_r,
+            'Item-total rho': corr_rho,
+            'Alpha if deleted': alpha_del,
+            'LOCO rank rho': loco_rho,
+            'Base alpha': base_alpha,
+        })
+    return pd.DataFrame(rows)
+
+
+def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path('outputs')):
+    """Evaluate criterion contributions, inter-criterion correlations, and rubric recommendations."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    rec_means_full = df_expert_ratings.groupby('Recording_Key')['Expert_Full_Exam_Percent'].mean()
+    outlier_key = str(rec_means_full.idxmin())
+    outlier_label = format_recording_label(outlier_key, label_map)
+    df_no_outlier = df_expert_ratings[df_expert_ratings['Recording_Key'].ne(outlier_key)].copy()
+
+    def _merge_contrib(criteria_list, label):
+        c_all = _criterion_contributions(df_expert_ratings, criteria_list)
+        c_no = _criterion_contributions(df_no_outlier, criteria_list)
+        merged = c_all[['Criterion', 'Var share (%)', 'Item-total r', 'Alpha if deleted', 'LOCO rank rho']].merge(
+            c_no[['Criterion', 'Var share (%)', 'Item-total r', 'Alpha if deleted', 'LOCO rank rho']],
+            on='Criterion',
+            suffixes=(' [all 18]', f' [excl {outlier_label}]'),
+        )
+        rec_all_alpha = cronbach_alpha(df_expert_ratings.groupby('Recording_Key')[criteria_list].mean())
+        rec_no_alpha = cronbach_alpha(df_no_outlier.groupby('Recording_Key')[criteria_list].mean())
+        print(
+            f'{label} Cronbach alpha: raw all-18={c_all["Base alpha"].iloc[0]:.3f} '
+            f'(rec-mean={rec_all_alpha:.3f}); '
+            f'excl. {outlier_label} raw={c_no["Base alpha"].iloc[0]:.3f} '
+            f'(rec-mean={rec_no_alpha:.3f})'
+        )
+        print(merged.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+        print()
+        return merged
+
+    df_contrib_full = _merge_contrib(EXPERT_CRITERIA, 'Full Exam (14 criteria)')
+    df_contrib_t2g = _merge_contrib(EXPERT_SCORE_CRITERIA, 'Task 2 + Global (9 criteria)')
+
+    const_criteria = [c for c in EXPERT_CRITERIA if df_expert_ratings[c].std(ddof=0) == 0]
+    active_criteria = [c for c in EXPERT_CRITERIA if c not in const_criteria]
+    if const_criteria:
+        print(f'Zero-variance criteria excluded from correlation matrices: {const_criteria}')
+
+    rec_means_all = df_expert_ratings.groupby('Recording_Key')[active_criteria].mean()
+    rec_means_no = df_no_outlier.groupby('Recording_Key')[active_criteria].mean()
+    corr_raw_rho = df_expert_ratings[active_criteria].corr(method='spearman')
+    corr_raw_tau = df_expert_ratings[active_criteria].corr(method='kendall')
+    corr_rec_all = rec_means_all.corr(method='spearman')
+    corr_rec_no_outlier = rec_means_no.corr(method='spearman')
+
+    pair_rows = []
+    for left, right in combinations(active_criteria, 2):
+        rho_raw = float(corr_raw_rho.loc[left, right])
+        tau_raw = float(corr_raw_tau.loc[left, right])
+        rho_18 = float(corr_rec_all.loc[left, right])
+        rho_17 = float(corr_rec_no_outlier.loc[left, right]) if (
+            rec_means_no[left].std(ddof=0) > 0 and rec_means_no[right].std(ddof=0) > 0
+        ) else np.nan
+        if max(abs(rho_18), abs(rho_17) if np.isfinite(rho_17) else 0.0) >= 0.50:
+            pair_rows.append({
+                'Criterion A': left,
+                'Criterion B': right,
+                'Raw rho (N=91)': rho_raw,
+                'Raw tau-b (N=91)': tau_raw,
+                'Rec-mean rho (N=18)': rho_18,
+                f'Rec-mean rho (N=17, excl {outlier_label})': rho_17,
+            })
+    df_top_pairs = pd.DataFrame(pair_rows)
+    if not df_top_pairs.empty:
+        df_top_pairs = df_top_pairs.sort_values(
+            'Rec-mean rho (N=18)', key=lambda s: s.abs(), ascending=False
+        ).reset_index(drop=True)
+        print(f'Top inter-criterion pairs (|rec-mean rho| >= 0.50; all 18 vs. excl. {outlier_label}):')
+        print(df_top_pairs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+        print()
+
+    # Build transparent data-driven rubric recommendations
+    rec_rows = []
+    contrib_lookup = df_contrib_full.set_index('Criterion')
+    e1_mask = df_expert_ratings['expert id'].eq(1)
+    other_mask = ~e1_mask
+    for criterion in EXPERT_CRITERIA:
+        values = df_expert_ratings[criterion]
+        maximum = EXPERT_CRITERION_MAX[criterion]
+        pct_max = float(values.eq(maximum).mean() * 100)
+        sd_val = float(values.std(ddof=1))
+        mat = df_expert_ratings.pivot_table(
+            index='Recording_Key', columns='expert id', values=criterion
+        ).to_numpy(dtype=float)
+        alpha_val = krippendorff_alpha_ordinal(mat)
+        var_18 = float(contrib_lookup.loc[criterion, 'Var share (%) [all 18]'])
+        var_17 = float(contrib_lookup.loc[criterion, f'Var share (%) [excl {outlier_label}]'])
+        e1_nonmax = int(df_expert_ratings.loc[e1_mask, criterion].lt(maximum).sum())
+        other_nonmax = int(df_expert_ratings.loc[other_mask, criterion].lt(maximum).sum())
+
+        if sd_val == 0:
+            action = 'Drop or replace'
+            rationale = '100% ceiling (zero variance across all 91 ratings)'
+        elif pct_max >= 95.0 or var_17 == 0.0:
+            action = 'Drop or rescale (0–1 -> 0–2/3)'
+            source = 'E1-only non-max' if other_nonmax == 0 else 'near-ceiling'
+            rationale = f'{pct_max:.1f}% at max ({source}); {var_17:.1f}% variance excl. {outlier_label}'
+        elif pct_max >= 85.0:
+            action = 'Review / consider finer scale'
+            rationale = f'{pct_max:.1f}% at max; modest variance share ({var_17:.1f}% excl. {outlier_label})'
+        elif np.isfinite(alpha_val) and alpha_val < 0.30:
+            action = 'Keep core; refine descriptors & calibrate'
+            rationale = f'Major discriminator ({var_17:.1f}% var share excl. {outlier_label}) but low alpha ({alpha_val:.2f})'
+        else:
+            action = 'Keep'
+            rationale = f'Active discriminator ({var_17:.1f}% var share excl. {outlier_label}); alpha={alpha_val:.2f}'
+
+        rec_rows.append({
+            'Criterion': criterion,
+            'Max': maximum,
+            '% at max': pct_max,
+            'E1/Others non-max': f'{e1_nonmax}/{other_nonmax}',
+            'Alpha ord': alpha_val,
+            'Var % (18)': var_18,
+            f'Var % (excl {outlier_label})': var_17,
+            'Recommendation': action,
+            'Rationale': rationale,
+        })
+    df_recommendations = pd.DataFrame(rec_rows)
+    print('Concrete rubric recommendations:')
+    print(df_recommendations.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    # Figure E3: Variance shares with vs without outlier
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6.5))
+    for ax, df_c, title in [
+        (ax1, df_contrib_full, 'Full Exam (14 criteria)'),
+        (ax2, df_contrib_t2g, 'Task 2 + Global (9 criteria)'),
+    ]:
+        plot_c = df_c.iloc[::-1].reset_index(drop=True)
+        y = np.arange(len(plot_c))
+        h = 0.38
+        c_all_col = 'Var share (%) [all 18]'
+        c_no_col = f'Var share (%) [excl {outlier_label}]'
+        ax.barh(y + h / 2, plot_c[c_all_col], height=h, color='#56B4E9', label='All 18 recordings')
+        ax.barh(y - h / 2, plot_c[c_no_col], height=h, color='#E69F00', label=f'Excl. {outlier_label} (17 recs)')
+        ax.set_yticks(y, plot_c['Criterion'])
+        ax.set_xlabel('Share of total score variance (%)')
+        ax.set_title(title)
+        ax.legend(loc='lower right', fontsize=8.5)
+    fig.suptitle(f'Criterion Variance Contributions to Expert Total Score (Sensitivity to {outlier_label})', y=1.01)
+    fig.tight_layout()
+    fig.savefig(output_dir / 'fig_expert_3_variance_contribution.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+
+    # Figure E4: Correlation heatmaps (N=18 vs N=17 excl outlier)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7), sharey=True)
+    boundaries = []
+    for idx in range(1, len(active_criteria)):
+        if EXPERT_CRITERION_SCOPE[active_criteria[idx]] != EXPERT_CRITERION_SCOPE[active_criteria[idx - 1]]:
+            boundaries.append(idx - 0.5)
+
+    for ax, corr_mat, title in [
+        (ax1, corr_rec_all, 'Recording-mean Spearman rho (all 18 recordings)'),
+        (ax2, corr_rec_no_outlier, f'Recording-mean Spearman rho (17 recs, excl. {outlier_label})'),
+    ]:
+        arr = corr_mat.to_numpy(dtype=float)
+        masked = np.ma.masked_invalid(arr)
+        cmap = plt.get_cmap('coolwarm').copy()
+        cmap.set_bad(color='#EEEEEE')
+        im = ax.imshow(masked, vmin=-1, vmax=1, cmap=cmap, aspect='auto')
+        ax.set_xticks(range(len(active_criteria)), active_criteria, rotation=45, ha='right', fontsize=8)
+        ax.set_yticks(range(len(active_criteria)), active_criteria, fontsize=8.5)
+        for b in boundaries:
+            ax.axhline(b, color='black', linewidth=1.2)
+            ax.axvline(b, color='black', linewidth=1.2)
+        for r in range(arr.shape[0]):
+            for c in range(arr.shape[1]):
+                val = arr[r, c]
+                if np.isfinite(val):
+                    txt_color = 'white' if abs(val) > 0.6 else 'black'
+                    ax.text(c, r, f'{val:.2f}', ha='center', va='center', fontsize=7, color=txt_color)
+                else:
+                    ax.text(c, r, 'const', ha='center', va='center', fontsize=6.5, color='#555555')
+        ax.set_title(title)
+    cbar = fig.colorbar(im, ax=[ax1, ax2], fraction=0.02, pad=0.02)
+    cbar.set_label('Spearman rho')
+    fig.suptitle('Expert Inter-Criterion Correlations (Zero-Variance Task1: Personal info Excluded)', y=1.02)
+    fig.savefig(output_dir / 'fig_expert_4_criterion_correlations.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+
+    return df_contrib_full, df_contrib_t2g, corr_rec_all, corr_rec_no_outlier, df_recommendations
+
+
+def student_expert_detailed_alignment(
+    df_ratings, df_expert_ratings, label_map=None, output_dir=Path('outputs')
+):
+    """Correlate student domains with expert subscores and individual criteria, and compare disagreement."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    df_stu = df_ratings.copy()
+    df_stu['Recording_Key'] = df_stu['Recording'].map(recording_key)
+    student_means = df_stu.groupby('Recording_Key')[DOMAINS].mean()
+    student_keys = student_means.index.tolist()
+
+    df_exp8 = df_expert_ratings[df_expert_ratings['Recording_Key'].isin(student_keys)].copy()
+    summary_cols = [
+        ('Expert Task 2 + Global (%)', 'Expert_Task2_Global_Percent'),
+        ('Expert Full Exam (%)', 'Expert_Full_Exam_Percent'),
+        ('Expert Task-only T1–3 (%)', 'Expert_Task_Only_Percent'),
+        ('Expert Global-only (%)', 'Expert_Global_Only_Percent'),
+        ('Expert Task 2 only (%)', 'Expert_Task2_Only_Percent'),
+    ]
+    exp_means = df_exp8.groupby('Recording_Key')[
+        [col for _, col in summary_cols] + EXPERT_CRITERIA
+    ].mean().reindex(student_keys)
+
+    rows = []
+    # Summary subscores
+    for label, col in summary_cols:
+        y = exp_means[col].to_numpy(dtype=float)
+        row = {
+            'Expert Measure': label,
+            'Group': 'Summary',
+            'Rec SD (N=8)': float(np.std(y, ddof=1)),
+            'N recs < max': np.nan,
+            'Status': 'Active',
+        }
+        for domain in DOMAINS:
+            x = student_means[domain].to_numpy(dtype=float)
+            row[f'{DOMAIN_LABELS[domain]} tau-b'] = float(stats.kendalltau(x, y, variant='b').statistic)
+            row[f'{DOMAIN_LABELS[domain]} rho'] = float(stats.spearmanr(x, y).statistic)
+        rows.append(row)
+
+    # Individual expert criteria
+    for criterion in EXPERT_CRITERIA:
+        maximum = EXPERT_CRITERION_MAX[criterion]
+        n_below = int(exp_means[criterion].lt(maximum).sum())
+        if n_below == 0:
+            status = 'Constant'
+        elif n_below == 1:
+            status = 'Degenerate (1/8 < max)'
+        else:
+            status = 'Active'
+        y = exp_means[criterion].to_numpy(dtype=float)
+        group = 'Task2+Global' if criterion in EXPERT_SCORE_CRITERIA else 'Task1/3'
+        row = {
+            'Expert Measure': criterion,
+            'Group': group,
+            'Rec SD (N=8)': float(np.std(y, ddof=1)),
+            'N recs < max': n_below,
+            'Status': status,
+        }
+        for domain in DOMAINS:
+            if n_below == 0:
+                row[f'{DOMAIN_LABELS[domain]} tau-b'] = np.nan
+                row[f'{DOMAIN_LABELS[domain]} rho'] = np.nan
+            else:
+                x = student_means[domain].to_numpy(dtype=float)
+                row[f'{DOMAIN_LABELS[domain]} tau-b'] = float(stats.kendalltau(x, y, variant='b').statistic)
+                row[f'{DOMAIN_LABELS[domain]} rho'] = float(stats.spearmanr(x, y).statistic)
+        rows.append(row)
+
+    df_detail_alignment = pd.DataFrame(rows)
+    print('Detailed student–expert criterion alignment (N = 8 overlapping recordings):')
+    print(df_detail_alignment.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    # Disagreement comparison across the 8 recordings
+    stu_sd = df_stu.groupby('Recording_Key')[DOMAINS].std(ddof=1).reindex(student_keys)
+    exp_t2g_sd = df_exp8.groupby('Recording_Key')['Expert_Task2_Global_Percent'].std(ddof=1).reindex(student_keys)
+    exp_t2g_rng = (
+        df_exp8.groupby('Recording_Key')['Expert_Task2_Global_Percent'].max()
+        - df_exp8.groupby('Recording_Key')['Expert_Task2_Global_Percent'].min()
+    ).reindex(student_keys)
+    exp_full_sd = df_exp8.groupby('Recording_Key')['Expert_Full_Exam_Percent'].std(ddof=1).reindex(student_keys)
+
+    df_exp8_no1 = df_exp8[df_exp8['expert id'].ne(1)]
+    exp_t2g_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Task2_Global_Percent'].std(ddof=1).reindex(student_keys)
+    exp_full_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Full_Exam_Percent'].std(ddof=1).reindex(student_keys)
+
+    df_disagreement_comp = pd.DataFrame({
+        'Recording': [format_recording_label(k, label_map) for k in student_keys],
+        'Stu Comprehensibility SD': stu_sd['Comprehensibility'].to_numpy(),
+        'Stu Foreign accent SD': stu_sd['Foreign_Accent'].to_numpy(),
+        'Stu Overall prof SD': stu_sd['Overall_Proficiency'].to_numpy(),
+        'Stu Mean SD': stu_sd.mean(axis=1).to_numpy(),
+        'Exp T2+G SD (all)': exp_t2g_sd.to_numpy(),
+        'Exp T2+G range (all)': exp_t2g_rng.to_numpy(),
+        'Exp Full SD (all)': exp_full_sd.to_numpy(),
+        'Exp T2+G SD (excl E1)': exp_t2g_sd_no1.to_numpy(),
+        'Exp Full SD (excl E1)': exp_full_sd_no1.to_numpy(),
+    }).iloc[sorted(range(len(student_keys)), key=lambda i: _label_sort_key(format_recording_label(student_keys[i], label_map)))].reset_index(drop=True)
+
+    print('\nRecording-level student vs. expert disagreement (N = 8):')
+    print(df_disagreement_comp.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    disp_corr_rows = []
+    for stu_col in ['Stu Comprehensibility SD', 'Stu Foreign accent SD', 'Stu Overall prof SD']:
+        for exp_col in ['Exp T2+G SD (all)', 'Exp Full SD (all)', 'Exp T2+G SD (excl E1)', 'Exp Full SD (excl E1)']:
+            disp_corr_rows.append({
+                'Student SD': stu_col,
+                'Expert SD': exp_col,
+                'Spearman rho': float(stats.spearmanr(df_disagreement_comp[stu_col], df_disagreement_comp[exp_col]).statistic),
+                'Kendall tau-b': float(stats.kendalltau(df_disagreement_comp[stu_col], df_disagreement_comp[exp_col], variant='b').statistic),
+            })
+    df_disp_corrs = pd.DataFrame(disp_corr_rows)
+    print('\nRank correlations between student SD and expert SD across the 8 recordings:')
+    print(df_disp_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    # Heatmap of Spearman rho across summary scores & 14 individual criteria
+    rho_cols = [f'{DOMAIN_LABELS[d]} rho' for d in DOMAINS]
+    heat = df_detail_alignment[rho_cols].to_numpy(dtype=float)
+    row_labels = df_detail_alignment['Expert Measure'].tolist()
+    statuses = df_detail_alignment['Status'].tolist()
+
+    fig, ax = plt.subplots(figsize=(9, 10))
+    masked_heat = np.ma.masked_invalid(heat)
+    cmap = plt.get_cmap('RdYlBu_r').copy()
+    cmap.set_bad(color='#EEEEEE')
+    im = ax.imshow(masked_heat, vmin=-1, vmax=1, cmap=cmap, aspect='auto')
+    ax.set_xticks(range(len(DOMAINS)), [DOMAIN_LABELS[d] for d in DOMAINS], fontsize=10)
+    ax.set_yticks(range(len(row_labels)), row_labels, fontsize=9)
+    ax.axhline(4.5, color='black', linewidth=1.5)
+    for r_idx, status in enumerate(statuses):
+        for c_idx in range(len(DOMAINS)):
+            val = heat[r_idx, c_idx]
+            if not np.isfinite(val):
+                ax.text(c_idx, r_idx, 'const.', ha='center', va='center', fontsize=8.5, color='#555555')
+            else:
+                suffix = ' *(1/8)' if status.startswith('Degenerate') else ''
+                txt_color = 'white' if abs(val) > 0.65 else 'black'
+                ax.text(c_idx, r_idx, f'{val:.2f}{suffix}', ha='center', va='center', fontsize=8.5, color=txt_color)
+    fig.colorbar(im, ax=ax, label='Spearman rho (N = 8 recordings)')
+    ax.set_title('Student Domains vs. Expert Summary Scores and Individual Criteria')
+    fig.text(
+        0.5, -0.01,
+        '*(1/8): Criterion is at rubric max for 7/8 recordings and dips only on one recording (driven by Expert 1); identical rho = 0.58 is a ceiling artifact.',
+        ha='center', fontsize=8.5, style='italic'
+    )
+    fig.tight_layout()
+    fig.savefig(output_dir / 'fig_step6_student_expert_criteria.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+
+    # Disagreement comparison plot
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    x_pos = np.arange(len(df_disagreement_comp))
+    w = 0.36
+    ax1.bar(
+        x_pos - w / 2, df_disagreement_comp['Exp T2+G SD (all)'], width=w,
+        color='#D55E00', alpha=0.85, label='Expert T2+G SD (all experts)'
+    )
+    ax1.bar(
+        x_pos + w / 2, df_disagreement_comp['Exp T2+G SD (excl E1)'], width=w,
+        color='#56B4E9', alpha=0.85, label='Expert T2+G SD (excl. Expert 1)'
+    )
+    ax1.set_xticks(x_pos, df_disagreement_comp['Recording'])
+    ax1.set_ylabel('Expert Task 2 + Global SD (% pts)')
+    ax1.set_title('Per-recording expert vs. student disagreement')
+    ax1_twin = ax1.twinx()
+    ax1_twin.plot(
+        x_pos, df_disagreement_comp['Stu Overall prof SD'],
+        color='#009E73', marker='o', linewidth=2, label='Student Overall prof SD (1–10)'
+    )
+    ax1_twin.set_ylabel('Student Overall proficiency SD (1–10)')
+    h1, l1 = ax1.get_legend_handles_labels()
+    h2, l2 = ax1_twin.get_legend_handles_labels()
+    ax1.legend(h1 + h2, l1 + l2, loc='upper right', fontsize=8)
+
+    ax2.scatter(
+        df_disagreement_comp['Stu Overall prof SD'],
+        df_disagreement_comp['Exp T2+G SD (all)'],
+        color='#D55E00', s=60, label='All experts'
+    )
+    ax2.scatter(
+        df_disagreement_comp['Stu Overall prof SD'],
+        df_disagreement_comp['Exp T2+G SD (excl E1)'],
+        color='#0072B2', marker='^', s=60, label='Excl. Expert 1'
+    )
+    for _, row in df_disagreement_comp.iterrows():
+        ax2.annotate(
+            row['Recording'],
+            (row['Stu Overall prof SD'], row['Exp T2+G SD (all)']),
+            xytext=(5, 4), textcoords='offset points', fontsize=8, color='#D55E00'
+        )
+        ax2.annotate(
+            row['Recording'],
+            (row['Stu Overall prof SD'], row['Exp T2+G SD (excl E1)']),
+            xytext=(5, -9), textcoords='offset points', fontsize=8, color='#0072B2'
+        )
+    ax2.set_xlabel('Student Overall proficiency SD (1–10)')
+    ax2.set_ylabel('Expert Task 2 + Global SD (% pts)')
+    ax2.set_title('Student vs. expert dispersion across 8 recordings')
+    ax2.legend(loc='upper right', fontsize=8.5)
+
+    fig.tight_layout()
+    fig.savefig(output_dir / 'fig_step6_student_vs_expert_disagreement.png', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+
+    return df_detail_alignment, df_disagreement_comp
