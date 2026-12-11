@@ -784,12 +784,12 @@ def parallel_panel_reliability_analysis(
     expert_panel_sizes = expert_panel_sizes or [1, 2, 3, 4, 5]
     rng = np.random.default_rng(seed)
 
-    student_matrix = (
+    student_wide = (
         df_student_ratings
         .pivot(index='Recording', columns='Rater', values='Overall_Proficiency')
         .sort_index()
-        .to_numpy(dtype=float)
     )
+    student_matrix = student_wide.to_numpy(dtype=float)
     if not np.isfinite(student_matrix).all():
         raise ValueError('Student overall-proficiency ratings must be complete for every rater and recording')
     if student_matrix.shape[1] < max(student_panel_sizes):
@@ -799,6 +799,7 @@ def parallel_panel_reliability_analysis(
     expert_scores['Expert_Task2_Global_Percent'] = pd.to_numeric(
         expert_scores['Expert_Task2_Global_Percent'], errors='raise'
     )
+    expert_scores['Recording_Key'] = expert_scores['Recording'].map(recording_key)
     if expert_scores['Recording'].isna().any() or not np.isfinite(
             expert_scores['Expert_Task2_Global_Percent']).all():
         raise ValueError('Expert ratings must have a recording and finite score')
@@ -808,6 +809,18 @@ def parallel_panel_reliability_analysis(
     ]
     if not expert_by_recording or min(map(len, expert_by_recording)) < max(expert_panel_sizes):
         raise ValueError('Each recording must have enough expert ratings for the requested panels')
+
+    student_keys = set(student_wide.index.map(recording_key))
+    shared_keys = student_keys.intersection(expert_scores['Recording_Key'].dropna().unique())
+    shared_student_matrix = student_wide.loc[
+        student_wide.index.map(recording_key).isin(shared_keys)
+    ].to_numpy(dtype=float)
+    shared_expert_by_recording = [
+        group['Expert_Task2_Global_Percent'].to_numpy(dtype=float)
+        for _, group in expert_scores.loc[
+            expert_scores['Recording_Key'].isin(shared_keys)
+        ].groupby('Recording_Key', sort=True)
+    ]
 
     def parallel_correlations(panel_a, panel_b):
         centered_a = panel_a - panel_a.mean(axis=1, keepdims=True)
@@ -871,37 +884,62 @@ def parallel_panel_reliability_analysis(
     student_result = result[result['Rater Group'].eq('Students')]
     expert_result = result[result['Rater Group'].eq('Experts')]
     expert_k3 = expert_result.loc[expert_result['Panel Size'].eq(3), 'Median Reliability']
-    student_at_80 = student_result.loc[
-        student_result['Median Reliability'].ge(0.80), 'Panel Size'
-    ]
-    if not expert_k3.empty:
-        expert_k3_reliability = expert_k3.iloc[0]
-        student_matching = student_result.loc[
-            student_result['Median Reliability'].ge(expert_k3_reliability), 'Panel Size'
+    student_shared_medians = {}
+    if len(shared_keys) >= 2 and shared_expert_by_recording and min(
+            map(len, shared_expert_by_recording)) >= 3:
+        for panel_size in student_panel_sizes:
+            samples_a = rng.integers(
+                student_matrix.shape[1], size=(n_sims, panel_size)
+            )
+            samples_b = rng.integers(
+                student_matrix.shape[1], size=(n_sims, panel_size)
+            )
+            panel_a = shared_student_matrix[:, samples_a].mean(axis=2).T
+            panel_b = shared_student_matrix[:, samples_b].mean(axis=2).T
+            student_shared_medians[panel_size] = np.nanmedian(
+                parallel_correlations(panel_a, panel_b)
+            )
+
+        shared_expert_a = np.empty((n_sims, len(shared_expert_by_recording)))
+        shared_expert_b = np.empty_like(shared_expert_a)
+        for recording_index, scores in enumerate(shared_expert_by_recording):
+            samples_a = rng.integers(len(scores), size=(n_sims, 3))
+            samples_b = rng.integers(len(scores), size=(n_sims, 3))
+            shared_expert_a[:, recording_index] = scores[samples_a].mean(axis=1)
+            shared_expert_b[:, recording_index] = scores[samples_b].mean(axis=1)
+        expert_k3_reliability = np.nanmedian(
+            parallel_correlations(shared_expert_a, shared_expert_b)
+        )
+        student_at_80 = [
+            size for size, reliability in student_shared_medians.items()
+            if reliability >= 0.80
         ]
-        if not student_matching.empty:
-            matching_size = student_matching.min()
-            efficiency_note = (
-                f'k=3 experts: median r={expert_k3_reliability:.2f}; '
+        student_matching = [
+            size for size, reliability in student_shared_medians.items()
+            if reliability >= expert_k3_reliability
+        ]
+        efficiency_note = (
+            f'On {len(shared_keys)} shared recordings, k=3 experts: '
+            f'median r={expert_k3_reliability:.2f}; '
+        )
+        if student_matching:
+            matching_size = min(student_matching)
+            efficiency_note += (
                 f'm={matching_size} students to match (ratio {matching_size / 3:.1f}:1)'
             )
-        elif not student_at_80.empty:
-            if expert_k3_reliability >= 0.80:
-                efficiency_note = (
-                    f'k=3 experts: median r={expert_k3_reliability:.2f}; '
-                    f'no tested student size matches; m={student_at_80.min()} '
-                    'first reaches r ≥ 0.80'
-                )
-            else:
-                efficiency_note = (
-                    f'k=3 experts: median r={expert_k3_reliability:.2f}; '
-                    f'm={student_at_80.min()} students first reaches r ≥ 0.80'
-                )
-        else:
-            efficiency_note = (
-                f'k=3 experts: median r={expert_k3_reliability:.2f}; '
-                'student median reliability does not reach r ≥ 0.80'
+        elif student_at_80:
+            efficiency_note += (
+                f'no tested student size matches; m={min(student_at_80)} '
+                'first reaches r ≥ 0.80'
             )
+        else:
+            efficiency_note += 'student median reliability does not reach r ≥ 0.80'
+    elif not expert_k3.empty:
+        expert_k3_reliability = expert_k3.iloc[0]
+        efficiency_note = (
+            'Rater efficiency comparison unavailable: fewer than two shared '
+            'recordings or fewer than three expert ratings per shared recording'
+        )
     else:
         efficiency_note = 'Rater efficiency comparison unavailable (k=3 result missing)'
 
