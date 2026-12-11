@@ -434,8 +434,14 @@ def expert_screening_and_profiles(
             'Mean': scores_by_expert.mean(axis=1),
             'SD': scores_by_expert.std(axis=1, ddof=0),
             'Range': scores_by_expert.max(axis=1) - scores_by_expert.min(axis=1),
+            'Missing': scores_by_expert.isna().sum(axis=1),
         })
+        extreme_missingness = int(
+            per_expert['Missing'].ge(max(1, int(np.ceil(len(recording_keys) * 0.25)))).sum()
+        )
         for measure in per_expert.columns:
+            if measure == 'Missing':
+                continue
             values = per_expert[measure].dropna()
             rater_rows.append({
                 'Score': label,
@@ -443,6 +449,8 @@ def expert_screening_and_profiles(
                 'Median across experts': values.median(),
                 'IQR across experts': values.quantile(0.75) - values.quantile(0.25),
                 'Zero-variance experts': int(per_expert['SD'].eq(0).sum())
+                if measure == 'SD' else np.nan,
+                'Experts with extreme missingness': extreme_missingness
                 if measure == 'SD' else np.nan,
             })
     print(
