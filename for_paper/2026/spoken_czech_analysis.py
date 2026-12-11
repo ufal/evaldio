@@ -780,7 +780,7 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
 def parallel_panel_reliability_analysis(
         df_student_ratings, df_expert_ratings, output_dir=Path('outputs'),
         student_panel_sizes=None, expert_panel_sizes=None, n_sims=2000, seed=43):
-    student_panel_sizes = student_panel_sizes or [1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+    student_panel_sizes = student_panel_sizes or list(range(1, 91))
     expert_panel_sizes = expert_panel_sizes or [1, 2, 3, 4, 5]
     rng = np.random.default_rng(seed)
 
@@ -812,15 +812,27 @@ def parallel_panel_reliability_analysis(
 
     student_keys = set(student_wide.index.map(recording_key))
     shared_keys = student_keys.intersection(expert_scores['Recording_Key'].dropna().unique())
-    shared_student_matrix = student_wide.loc[
-        student_wide.index.map(recording_key).isin(shared_keys)
-    ].to_numpy(dtype=float)
-    shared_expert_by_recording = [
-        group['Expert_Task2_Global_Percent'].to_numpy(dtype=float)
-        for _, group in expert_scores.loc[
-            expert_scores['Recording_Key'].isin(shared_keys)
-        ].groupby('Recording_Key', sort=True)
+    shared_recordings = [
+        recording for recording in student_wide.index
+        if recording_key(recording) in shared_keys
     ]
+    shared_student_matrix = student_wide.loc[shared_recordings].to_numpy(dtype=float)
+    shared_expert_by_key = {
+        key: group['Expert_Task2_Global_Percent'].to_numpy(dtype=float)
+        for key, group in expert_scores.loc[
+            expert_scores['Recording_Key'].isin(shared_keys)
+        ].groupby('Recording_Key')
+    }
+    shared_expert_by_recording = [
+        shared_expert_by_key[recording_key(recording)]
+        for recording in shared_recordings
+    ]
+    if len(shared_recordings) < 2 or min(map(len, shared_expert_by_recording)) < max(
+            expert_panel_sizes):
+        raise ValueError(
+            'At least two shared recordings and enough assigned experts per recording '
+            'are required for the sensitivity analysis'
+        )
 
     def parallel_correlations(panel_a, panel_b):
         try:
@@ -834,7 +846,9 @@ def parallel_panel_reliability_analysis(
     rows = []
     for group_name, panel_sizes, ratings_by_recording in (
             ('Students', student_panel_sizes, None),
-            ('Experts', expert_panel_sizes, expert_by_recording)):
+            ('Experts (19 recordings)', expert_panel_sizes, expert_by_recording),
+            (f'Experts ({len(shared_recordings)}-recording sensitivity)',
+             expert_panel_sizes, shared_expert_by_recording)):
         for panel_size in panel_sizes:
             if group_name == 'Students':
                 samples_a = rng.integers(
@@ -879,8 +893,26 @@ def parallel_panel_reliability_analysis(
     print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
 
     student_result = result[result['Rater Group'].eq('Students')]
-    expert_result = result[result['Rater Group'].eq('Experts')]
-    expert_k3 = expert_result.loc[expert_result['Panel Size'].eq(3), 'Median Reliability']
+    expert_result = result[result['Rater Group'].eq('Experts (19 recordings)')]
+    expert_sensitivity_result = result[
+        result['Rater Group'].eq(
+            f'Experts ({len(shared_recordings)}-recording sensitivity)'
+        )
+    ]
+    expert_median_comparison = expert_result.merge(
+        expert_sensitivity_result, on='Panel Size', suffixes=('_19', '_8')
+    )
+    max_expert_median_difference = np.max(np.abs(
+        expert_median_comparison['Median Reliability_19']
+        - expert_median_comparison['Median Reliability_8']
+    ))
+    print(
+        'Maximum absolute difference between 19-recording and '
+        f'8-recording expert reliability medians: {max_expert_median_difference:.3f}'
+    )
+    expert_k3 = expert_sensitivity_result.loc[
+        expert_sensitivity_result['Panel Size'].eq(3), 'Median Reliability'
+    ]
     student_shared_medians = {}
     if len(shared_keys) >= 2 and shared_expert_by_recording and min(
             map(len, shared_expert_by_recording)) >= 3:
@@ -897,16 +929,7 @@ def parallel_panel_reliability_analysis(
                 parallel_correlations(panel_a, panel_b)
             )
 
-        shared_expert_a = np.empty((n_sims, len(shared_expert_by_recording)))
-        shared_expert_b = np.empty_like(shared_expert_a)
-        for recording_index, scores in enumerate(shared_expert_by_recording):
-            samples_a = rng.integers(len(scores), size=(n_sims, 3))
-            samples_b = rng.integers(len(scores), size=(n_sims, 3))
-            shared_expert_a[:, recording_index] = scores[samples_a].mean(axis=1)
-            shared_expert_b[:, recording_index] = scores[samples_b].mean(axis=1)
-        expert_k3_reliability = np.nanmedian(
-            parallel_correlations(shared_expert_a, shared_expert_b)
-        )
+        expert_k3_reliability = expert_k3.iloc[0]
         student_at_80 = [
             size for size, reliability in student_shared_medians.items()
             if reliability >= 0.80
@@ -952,15 +975,21 @@ def parallel_panel_reliability_analysis(
     ax.plot(
         expert_result['Panel Size'], expert_result['Median Reliability'],
         color='#D55E00', linewidth=2, linestyle='--', marker='s',
-        label='Adult experts',
+        label='Adult experts (19 recordings)',
     )
     ax.fill_between(
         expert_result['Panel Size'], expert_result['95% CI lower'],
         expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
     )
+    ax.plot(
+        expert_sensitivity_result['Panel Size'],
+        expert_sensitivity_result['Median Reliability'],
+        color='#CC79A7', linewidth=2, linestyle=':', marker='D',
+        label=f'Adult experts ({len(shared_recordings)}-recording sensitivity)',
+    )
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
-    ax.axhline(0.90, color='#7F7F7F', linestyle=':', linewidth=1,
+    ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
                label='High precision (0.90)')
     ax.set_xlabel('Panel Size (m for students, k for experts)')
     ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
