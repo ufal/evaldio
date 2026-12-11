@@ -834,14 +834,32 @@ def parallel_panel_reliability_analysis(
             'are required for the sensitivity analysis'
         )
 
-    def parallel_correlations(panel_a, panel_b):
+    correlation_functions = {
+        'Pearson': stats.pearsonr,
+        'Spearman': stats.spearmanr,
+    }
+
+    def parallel_correlations(panel_a, panel_b, correlation):
+        function = stats.pearsonr
+        if correlation == 'Spearman':
+            panel_a = stats.rankdata(panel_a, axis=1)
+            panel_b = stats.rankdata(panel_b, axis=1)
+            valid = (np.ptp(panel_a, axis=1) > 0) & (np.ptp(panel_b, axis=1) > 0)
+            correlations = np.full(panel_a.shape[0], np.nan)
+            if not valid.any():
+                return correlations
+            panel_a, panel_b = panel_a[valid], panel_b[valid]
         try:
-            return stats.pearsonr(panel_a, panel_b, axis=1).statistic
+            values = function(panel_a, panel_b, axis=1).statistic
         except TypeError:
-            return np.array([
-                stats.pearsonr(panel_a_row, panel_b_row).statistic
+            values = np.array([
+                function(panel_a_row, panel_b_row).statistic
                 for panel_a_row, panel_b_row in zip(panel_a, panel_b)
             ])
+        if correlation == 'Spearman':
+            correlations[valid] = values
+            return correlations
+        return values
 
     rows = []
     for group_name, panel_sizes, ratings_by_recording in (
@@ -872,142 +890,158 @@ def parallel_panel_reliability_analysis(
                     panel_a[:, recording_index] = scores[samples_a].mean(axis=1)
                     panel_b[:, recording_index] = scores[samples_b].mean(axis=1)
 
-            correlations = parallel_correlations(panel_a, panel_b)
-            valid = correlations[np.isfinite(correlations)]
-            if not len(valid):
-                raise ValueError(
-                    f'All parallel-panel correlations were undefined for '
-                    f'{group_name.lower()} panel size {panel_size}'
-                )
-            lower, upper = np.percentile(valid, [2.5, 97.5])
-            rows.append({
-                'Rater Group': group_name,
-                'Panel Size': panel_size,
-                'Median Reliability': np.median(valid),
-                '95% CI lower': lower,
-                '95% CI upper': upper,
-            })
+            for correlation in correlation_functions:
+                values = parallel_correlations(panel_a, panel_b, correlation)
+                valid = values[np.isfinite(values)]
+                if not len(valid):
+                    raise ValueError(
+                        f'All {correlation.lower()} parallel-panel correlations '
+                        f'were undefined for {group_name.lower()} panel size {panel_size}'
+                    )
+                lower, upper = np.percentile(valid, [2.5, 97.5])
+                rows.append({
+                    'Correlation': correlation,
+                    'Rater Group': group_name,
+                    'Panel Size': panel_size,
+                    'Median Reliability': np.median(valid),
+                    '95% CI lower': lower,
+                    '95% CI upper': upper,
+                })
 
     result = pd.DataFrame(rows)
     print('Symmetric parallel-panel reliability summary:')
     print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
 
-    student_result = result[result['Rater Group'].eq('Students')]
-    expert_result = result[result['Rater Group'].eq('Experts (19 recordings)')]
-    expert_sensitivity_result = result[
-        result['Rater Group'].eq(
-            f'Experts ({len(shared_recordings)}-recording sensitivity)'
-        )
-    ]
-    expert_median_comparison = expert_result.merge(
-        expert_sensitivity_result, on='Panel Size', suffixes=('_19', '_8')
-    )
-    max_expert_median_difference = np.max(np.abs(
-        expert_median_comparison['Median Reliability_19']
-        - expert_median_comparison['Median Reliability_8']
-    ))
-    print(
-        'Maximum absolute difference between 19-recording and '
-        f'8-recording expert reliability medians: {max_expert_median_difference:.3f}'
-    )
-    expert_k3 = expert_sensitivity_result.loc[
-        expert_sensitivity_result['Panel Size'].eq(3), 'Median Reliability'
-    ]
-    student_shared_medians = {}
-    if len(shared_keys) >= 2 and shared_expert_by_recording and min(
-            map(len, shared_expert_by_recording)) >= 3:
-        for panel_size in student_panel_sizes:
-            samples_a = rng.integers(
-                student_matrix.shape[1], size=(n_sims, panel_size)
-            )
-            samples_b = rng.integers(
-                student_matrix.shape[1], size=(n_sims, panel_size)
-            )
-            panel_a = shared_student_matrix[:, samples_a].mean(axis=2).T
-            panel_b = shared_student_matrix[:, samples_b].mean(axis=2).T
-            student_shared_medians[panel_size] = np.nanmedian(
-                parallel_correlations(panel_a, panel_b)
-            )
-
-        expert_k3_reliability = expert_k3.iloc[0]
-        student_at_80 = [
-            size for size, reliability in student_shared_medians.items()
-            if reliability >= 0.80
-        ]
-        student_matching = [
-            size for size, reliability in student_shared_medians.items()
-            if reliability >= expert_k3_reliability
-        ]
-        efficiency_note = (
-            f'On {len(shared_keys)} shared recordings, k=3 experts: '
-            f'median r={expert_k3_reliability:.2f}; '
-        )
-        if student_matching:
-            matching_size = min(student_matching)
-            efficiency_note += (
-                f'm={matching_size} students to match (ratio {matching_size / 3:.1f}:1)'
-            )
-        elif student_at_80:
-            efficiency_note += (
-                f'no tested student size matches; m={min(student_at_80)} '
-                'first reaches r ≥ 0.80'
-            )
-        else:
-            efficiency_note += 'student median reliability does not reach r ≥ 0.80'
-    elif not expert_k3.empty:
-        expert_k3_reliability = expert_k3.iloc[0]
-        efficiency_note = (
-            'Rater efficiency comparison unavailable: fewer than two shared '
-            'recordings or fewer than three expert ratings per shared recording'
-        )
-    else:
-        efficiency_note = 'Rater efficiency comparison unavailable (k=3 result missing)'
-
-    fig, ax = plt.subplots(figsize=(10, 6))
-    ax.plot(
-        student_result['Panel Size'], student_result['Median Reliability'],
-        color='#0072B2', linewidth=2, marker='o', label='Non-expert students',
-    )
-    ax.fill_between(
-        student_result['Panel Size'], student_result['95% CI lower'],
-        student_result['95% CI upper'], color='#0072B2', alpha=0.18,
-    )
-    ax.plot(
-        expert_result['Panel Size'], expert_result['Median Reliability'],
-        color='#D55E00', linewidth=2, linestyle='--', marker='s',
-        label='Adult experts (19 recordings)',
-    )
-    ax.fill_between(
-        expert_result['Panel Size'], expert_result['95% CI lower'],
-        expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
-    )
-    ax.plot(
-        expert_sensitivity_result['Panel Size'],
-        expert_sensitivity_result['Median Reliability'],
-        color='#CC79A7', linewidth=2, linestyle=':', marker='D',
-        label=f'Adult experts ({len(shared_recordings)}-recording sensitivity)',
-    )
-    ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
-               label='Acceptable reliability (0.80)')
-    ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
-               label='High precision (0.90)')
-    ax.set_xlabel('Panel Size (m for students, k for experts)')
-    ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
-    ax.set_xlim(0, max(student_panel_sizes) + 3)
-    ax.set_ylim(0, 1)
-    ax.text(
-        0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
-        va='bottom', bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
-    )
-    ax.legend(loc='lower right')
-    ax.set_title('Parallel-panel reliability by rater group and panel size')
-    fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(
-        output_dir / 'fig2_panel_size_calibration.png', dpi=300, bbox_inches='tight'
-    )
-    plt.close(fig)
+
+    def plot_calibration(correlation, efficiency_note):
+        correlation_result = result[result['Correlation'].eq(correlation)]
+        student_result = correlation_result[
+            correlation_result['Rater Group'].eq('Students')
+        ]
+        expert_result = correlation_result[
+            correlation_result['Rater Group'].eq('Experts (19 recordings)')
+        ]
+        expert_sensitivity_result = correlation_result[
+            correlation_result['Rater Group'].eq(
+                f'Experts ({len(shared_recordings)}-recording sensitivity)'
+            )
+        ]
+        fig, ax = plt.subplots(figsize=(10, 6))
+        ax.plot(
+            student_result['Panel Size'], student_result['Median Reliability'],
+            color='#0072B2', linewidth=2, marker='o', label='Non-expert students',
+        )
+        ax.fill_between(
+            student_result['Panel Size'], student_result['95% CI lower'],
+            student_result['95% CI upper'], color='#0072B2', alpha=0.18,
+        )
+        ax.plot(
+            expert_result['Panel Size'], expert_result['Median Reliability'],
+            color='#D55E00', linewidth=2, linestyle='--', marker='s',
+            label='Adult experts (19 recordings)',
+        )
+        ax.fill_between(
+            expert_result['Panel Size'], expert_result['95% CI lower'],
+            expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
+        )
+        ax.plot(
+            expert_sensitivity_result['Panel Size'],
+            expert_sensitivity_result['Median Reliability'],
+            color='#CC79A7', linewidth=2, linestyle=':', marker='D',
+            label=f'Adult experts ({len(shared_recordings)}-recording sensitivity)',
+        )
+        ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
+                   label='Acceptable reliability (0.80)')
+        ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
+                   label='High precision (0.90)')
+        ax.set_xlabel('Panel Size (m for students, k for experts)')
+        y_label = (
+            'Empirical Parallel-Form Reliability (r = ICC)'
+            if correlation == 'Pearson'
+            else 'Empirical Parallel-Form Reliability (Spearman ρ)'
+        )
+        ax.set_ylabel(y_label)
+        ax.set_xlim(0, max(student_panel_sizes) + 3)
+        ax.set_ylim(0, 1)
+        ax.text(
+            0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
+            va='bottom',
+            bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
+        )
+        ax.legend(loc='lower right')
+        ax.set_title(f'{correlation} parallel-panel reliability by rater group')
+        fig.tight_layout()
+        suffix = '' if correlation == 'Pearson' else '_spearman'
+        fig.savefig(
+            output_dir / f'fig2_panel_size_calibration{suffix}.png',
+            dpi=300, bbox_inches='tight',
+        )
+        plt.close(fig)
+
+    for correlation in correlation_functions:
+        correlation_result = result[result['Correlation'].eq(correlation)]
+        expert_result = correlation_result[
+            correlation_result['Rater Group'].eq('Experts (19 recordings)')
+        ]
+        expert_sensitivity_result = correlation_result[
+            correlation_result['Rater Group'].eq(
+                f'Experts ({len(shared_recordings)}-recording sensitivity)'
+            )
+        ]
+        expert_median_comparison = expert_result.merge(
+            expert_sensitivity_result, on='Panel Size', suffixes=('_19', '_8')
+        )
+        max_expert_median_difference = np.max(np.abs(
+            expert_median_comparison['Median Reliability_19']
+            - expert_median_comparison['Median Reliability_8']
+        ))
+        print(
+            f'{correlation}: maximum absolute difference between 19-recording and '
+            f'8-recording expert reliability medians: {max_expert_median_difference:.3f}'
+        )
+        expert_k3 = expert_sensitivity_result.loc[
+            expert_sensitivity_result['Panel Size'].eq(3), 'Median Reliability'
+        ]
+        student_shared_medians = {}
+        if len(shared_recordings) >= 2 and min(
+                map(len, shared_expert_by_recording)) >= 3:
+            for panel_size in student_panel_sizes:
+                samples_a = rng.integers(
+                    student_matrix.shape[1], size=(n_sims, panel_size)
+                )
+                samples_b = rng.integers(
+                    student_matrix.shape[1], size=(n_sims, panel_size)
+                )
+                panel_a = shared_student_matrix[:, samples_a].mean(axis=2).T
+                panel_b = shared_student_matrix[:, samples_b].mean(axis=2).T
+                shared_correlations = parallel_correlations(
+                    panel_a, panel_b, correlation
+                )
+                student_shared_medians[panel_size] = np.nanmedian(shared_correlations)
+
+            expert_k3_reliability = expert_k3.iloc[0]
+            student_matching = [
+                size for size, reliability in student_shared_medians.items()
+                if reliability >= expert_k3_reliability
+            ]
+            efficiency_note = (
+                f'On {len(shared_recordings)} shared recordings, k=3 experts: '
+                f'median {correlation.lower()}={expert_k3_reliability:.2f}; '
+            )
+            if student_matching:
+                matching_size = min(student_matching)
+                efficiency_note += (
+                    f'm={matching_size} students to match '
+                    f'(ratio {matching_size / 3:.1f}:1)'
+                )
+            else:
+                efficiency_note += 'no tested student size matches that reliability'
+        else:
+            efficiency_note = 'Rater efficiency comparison unavailable'
+        plot_calibration(correlation, efficiency_note)
+
     return result
 
 
