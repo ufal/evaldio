@@ -809,6 +809,8 @@ def parallel_panel_reliability_analysis(
     ]
     if not expert_by_recording or min(map(len, expert_by_recording)) < max(expert_panel_sizes):
         raise ValueError('Each recording must have enough expert ratings for the requested panels')
+    n_expert_recordings = len(expert_by_recording)
+    expert_group_name = f'Experts ({n_expert_recordings} recordings)'
 
     student_keys = set(student_wide.index.map(recording_key))
     shared_keys = student_keys.intersection(expert_scores['Recording_Key'].dropna().unique())
@@ -827,12 +829,15 @@ def parallel_panel_reliability_analysis(
         shared_expert_by_key[recording_key(recording)]
         for recording in shared_recordings
     ]
-    if len(shared_recordings) < 2 or min(map(len, shared_expert_by_recording)) < max(
+    if not shared_recordings or min(map(len, shared_expert_by_recording)) < max(
             expert_panel_sizes):
         raise ValueError(
-            'At least two shared recordings and enough assigned experts per recording '
+            'Shared recordings and enough assigned experts per recording '
             'are required for the sensitivity analysis'
         )
+    if len(shared_recordings) < 2:
+        raise ValueError('At least two shared recordings are required to calculate correlations')
+    sensitivity_group_name = f'Experts ({len(shared_recordings)} shared recordings)'
 
     correlation_functions = {
         'Pearson': stats.pearsonr,
@@ -864,9 +869,8 @@ def parallel_panel_reliability_analysis(
     rows = []
     for group_name, panel_sizes, ratings_by_recording in (
             ('Students', student_panel_sizes, None),
-            ('Experts (19 recordings)', expert_panel_sizes, expert_by_recording),
-            (f'Experts ({len(shared_recordings)}-recording sensitivity)',
-             expert_panel_sizes, shared_expert_by_recording)):
+            (expert_group_name, expert_panel_sizes, expert_by_recording),
+            (sensitivity_group_name, expert_panel_sizes, shared_expert_by_recording)):
         for panel_size in panel_sizes:
             if group_name == 'Students':
                 samples_a = rng.integers(
@@ -965,9 +969,9 @@ def parallel_panel_reliability_analysis(
             group[measure].to_numpy(dtype=float)
             for _, group in measure_ratings.groupby('Recording', sort=True)
         ]
-        if len(recordings) != 19 or min(map(len, recordings)) < max(expert_panel_sizes):
+        if not recordings or min(map(len, recordings)) < max(expert_panel_sizes):
             raise ValueError(
-                f'{measure} must have 19 recordings and enough assigned experts '
+                f'{measure} must have recordings and enough assigned experts '
                 'for the requested panel sizes'
             )
         for panel_size in expert_panel_sizes:
@@ -1009,12 +1013,10 @@ def parallel_panel_reliability_analysis(
             correlation_result['Rater Group'].eq('Students')
         ]
         expert_result = correlation_result[
-            correlation_result['Rater Group'].eq('Experts (19 recordings)')
+            correlation_result['Rater Group'].eq(expert_group_name)
         ]
         expert_sensitivity_result = correlation_result[
-            correlation_result['Rater Group'].eq(
-                f'Experts ({len(shared_recordings)}-recording sensitivity)'
-            )
+            correlation_result['Rater Group'].eq(sensitivity_group_name)
         ]
         fig, ax = plt.subplots(figsize=(10, 6))
         ax.plot(
@@ -1028,7 +1030,7 @@ def parallel_panel_reliability_analysis(
         ax.plot(
             expert_result['Panel Size'], expert_result['Median Reliability'],
             color='#D55E00', linewidth=2, linestyle='--', marker='s',
-            label='Adult experts (19 recordings)',
+            label=f'Adult experts ({n_expert_recordings} recordings)',
         )
         ax.fill_between(
             expert_result['Panel Size'], expert_result['95% CI lower'],
@@ -1038,7 +1040,7 @@ def parallel_panel_reliability_analysis(
             expert_sensitivity_result['Panel Size'],
             expert_sensitivity_result['Median Reliability'],
             color='#CC79A7', linewidth=2, linestyle=':', marker='D',
-            label=f'Adult experts ({len(shared_recordings)}-recording sensitivity)',
+            label=f'Adult experts ({len(shared_recordings)} shared recordings)',
         )
         ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='Acceptable reliability (0.80)')
@@ -1138,23 +1140,23 @@ def parallel_panel_reliability_analysis(
     for correlation in correlation_functions:
         correlation_result = result[result['Correlation'].eq(correlation)]
         expert_result = correlation_result[
-            correlation_result['Rater Group'].eq('Experts (19 recordings)')
+            correlation_result['Rater Group'].eq(expert_group_name)
         ]
         expert_sensitivity_result = correlation_result[
-            correlation_result['Rater Group'].eq(
-                f'Experts ({len(shared_recordings)}-recording sensitivity)'
-            )
+            correlation_result['Rater Group'].eq(sensitivity_group_name)
         ]
         expert_median_comparison = expert_result.merge(
-            expert_sensitivity_result, on='Panel Size', suffixes=('_19', '_8')
+            expert_sensitivity_result, on='Panel Size',
+            suffixes=('_all_recordings', '_shared_recordings'),
         )
         max_expert_median_difference = np.max(np.abs(
-            expert_median_comparison['Median Reliability_19']
-            - expert_median_comparison['Median Reliability_8']
+            expert_median_comparison['Median Reliability_all_recordings']
+            - expert_median_comparison['Median Reliability_shared_recordings']
         ))
         print(
-            f'{correlation}: maximum absolute difference between 19-recording and '
-            f'8-recording expert reliability medians: {max_expert_median_difference:.3f}'
+            f'{correlation}: maximum absolute difference between expert reliability '
+            f'medians on all {n_expert_recordings} recordings and the '
+            f'{len(shared_recordings)} shared recordings: {max_expert_median_difference:.3f}'
         )
         expert_k3 = expert_sensitivity_result.loc[
             expert_sensitivity_result['Panel Size'].eq(3), 'Median Reliability'
