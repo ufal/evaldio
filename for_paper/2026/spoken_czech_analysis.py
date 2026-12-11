@@ -780,7 +780,7 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
 def parallel_panel_reliability_analysis(
         df_student_ratings, df_expert_ratings, output_dir=Path('outputs'),
         student_panel_sizes=None, expert_panel_sizes=None, n_sims=2000, seed=43):
-    student_panel_sizes = student_panel_sizes or [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+    student_panel_sizes = student_panel_sizes or [1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
     expert_panel_sizes = expert_panel_sizes or [1, 2, 3, 4, 5]
     rng = np.random.default_rng(seed)
 
