@@ -556,7 +556,49 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
         })
     df_correlations = pd.DataFrame(correlation_rows)
 
+    within_rows = []
+    within_pairs = [
+        ('Comprehensibility', 'Foreign_Accent', 'Comp–Accent'),
+        ('Comprehensibility', 'Overall_Proficiency', 'Comp–Overall'),
+        ('Foreign_Accent', 'Overall_Proficiency', 'Accent–Overall'),
+    ]
+    rec_labels_sorted = sorted(
+        df_ratings['Recording'].unique(),
+        key=lambda rec: _label_sort_key(format_recording_label(rec, label_map)),
+    )
+    for rec in rec_labels_sorted:
+        rec_df = df_ratings[df_ratings['Recording'].eq(rec)]
+        wrow = {'Recording': format_recording_label(rec, label_map)}
+        for left, right, short in within_pairs:
+            sub = rec_df[[left, right]].dropna()
+            x_w = sub[left].to_numpy(dtype=float)
+            y_w = sub[right].to_numpy(dtype=float)
+            if len(sub) >= 2 and np.std(x_w) > 0 and np.std(y_w) > 0:
+                wrow[f'{short} r'] = float(stats.pearsonr(x_w, y_w).statistic)
+                wrow[f'{short} rho'] = float(stats.spearmanr(x_w, y_w).statistic)
+            else:
+                wrow[f'{short} r'] = np.nan
+                wrow[f'{short} rho'] = np.nan
+        within_rows.append(wrow)
+    df_within = pd.DataFrame(within_rows)
+    stat_cols = [col for col in df_within.columns if col != 'Recording']
+    mean_row = {'Recording': 'Mean'}
+    range_row = {'Recording': 'Min–Max'}
+    for col in stat_cols:
+        mean_row[col] = float(df_within[col].mean())
+        range_row[col] = f'{df_within[col].min():.3f}–{df_within[col].max():.3f}'
+    df_within_display = df_within.copy()
+    for col in stat_cols:
+        df_within_display[col] = df_within_display[col].map(lambda v: f'{v:.3f}' if np.isfinite(v) else 'NaN')
+    mean_display = {'Recording': 'Mean', **{col: f'{mean_row[col]:.3f}' for col in stat_cols}}
+    df_within_display = pd.concat(
+        [df_within_display, pd.DataFrame([mean_display, range_row])], ignore_index=True
+    )
+    print('\nWithin-recording student correlations across R1–R8 (N = 90 raters per recording):')
+    print(df_within_display.to_string(index=False))
+
     model_rows = []
+    nested_rows = []
     try:
         import statsmodels.formula.api as smf
 
@@ -567,13 +609,14 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
             model_data[f'z_{column}'] = (
                 (model_data[column] - model_data[column].mean()) / sd if sd else 0
             )
+        vc_spec = {
+            'Rater': '0 + C(Rater)',
+            'Recording': '0 + C(Recording)',
+        }
         model = smf.mixedlm(
             'z_Overall_Proficiency ~ z_Comprehensibility + z_Foreign_Accent',
             model_data, groups=np.ones(len(model_data)), re_formula='0',
-            vc_formula={
-                'Rater': '0 + C(Rater)',
-                'Recording': '0 + C(Recording)',
-            }
+            vc_formula=vc_spec,
         ).fit(reml=False, method='lbfgs')
         for term in ['z_Comprehensibility', 'z_Foreign_Accent']:
             model_rows.append({
@@ -584,6 +627,34 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
                 'p-value': model.pvalues[term],
             })
         df_model = pd.DataFrame(model_rows)
+
+        def _marginal_r2(fit):
+            fe_var = float(np.var(np.asarray(fit.model.exog @ fit.fe_params, dtype=float), ddof=0))
+            vc_sum = float(np.sum(fit.vcomp)) if hasattr(fit, 'vcomp') and len(fit.vcomp) else 0.0
+            total_var = fe_var + vc_sum + float(fit.scale)
+            return fe_var / total_var if total_var > 0 else np.nan
+
+        nested_specs = [
+            ('Comprehensibility only', 'z_Overall_Proficiency ~ z_Comprehensibility', None),
+            ('Foreign accent only', 'z_Overall_Proficiency ~ z_Foreign_Accent', None),
+            ('Both predictors (joint)', 'z_Overall_Proficiency ~ z_Comprehensibility + z_Foreign_Accent', model),
+        ]
+        for label, formula, prefit in nested_specs:
+            try:
+                fit = prefit if prefit is not None else smf.mixedlm(
+                    formula, model_data, groups=np.ones(len(model_data)),
+                    re_formula='0', vc_formula=vc_spec,
+                ).fit(reml=False, method='lbfgs')
+                nested_rows.append({
+                    'Model': label,
+                    'beta Comp': float(fit.fe_params.get('z_Comprehensibility', np.nan)),
+                    'beta Accent': float(fit.fe_params.get('z_Foreign_Accent', np.nan)),
+                    'Marginal R2 (fixed)': _marginal_r2(fit),
+                    'Log-likelihood': float(fit.llf),
+                    'AIC': float(fit.aic),
+                })
+            except Exception as nested_err:
+                print(f'\nNested mixed-effects model ({label}) failed to fit: {nested_err}')
     except ImportError:
         df_model = pd.DataFrame(columns=[
             'Predictor', 'Standardized estimate', '95% CI lower', '95% CI upper', 'p-value'
@@ -604,8 +675,12 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
         if column not in df_correlations:
             df_correlations[column] = np.nan
     df_table3 = pd.concat([df_correlations, model_table[df_correlations.columns]], ignore_index=True)
-    print('Table 3: Recording-level correlations and standardized mixed-model estimates')
+    print('\nTable 3: Recording-level correlations and standardized mixed-model estimates')
     print(df_table3.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    if nested_rows:
+        df_nested = pd.DataFrame(nested_rows)
+        print('\nNested mixed-effects model comparison (predicting z_Overall_Proficiency):')
+        print(df_nested.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
 
     standardized = (means - means.mean()) / means.std(ddof=0).replace(0, np.nan)
     plot_order = ['Foreign_Accent', 'Comprehensibility', 'Overall_Proficiency', 'Adult expert']
@@ -1350,7 +1425,8 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs'), label_map=No
     grouped['Diff_Adult_minus_Student'] = grouped['Adult_Score'] - grouped['Student_Prof_Pct']
     grouped['Mean_Score'] = (grouped['Adult_Score'] + grouped['Student_Prof_Pct']) / 2
     bias = grouped['Diff_Adult_minus_Student'].mean()
-    sd_diff = grouped['Diff_Adult_minus_Student'].std(ddof=0)
+    # Sample SD (ddof=1) is standard for Bland-Altman 95% LoA
+    sd_diff = grouped['Diff_Adult_minus_Student'].std(ddof=1)
     upper, lower = bias + 1.96 * sd_diff, bias - 1.96 * sd_diff
     slope, intercept, r_value, p_value, _ = stats.linregress(
         grouped['Overall_Proficiency'], grouped['Adult_Score']
@@ -1867,7 +1943,8 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
         print(df_top_pairs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
         print()
 
-    # Build transparent data-driven rubric recommendations
+    # Categorize criteria diagnostically; criterion removal was deferred per team agreement
+    # because ceiling items likely act as pass/fail floor gates in a pre-selected A2 sample.
     rec_rows = []
     contrib_lookup = df_contrib_full.set_index('Criterion')
     e1_mask = df_expert_ratings['expert id'].eq(1)
@@ -1886,22 +1963,38 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
         e1_nonmax = int(df_expert_ratings.loc[e1_mask, criterion].lt(maximum).sum())
         other_nonmax = int(df_expert_ratings.loc[other_mask, criterion].lt(maximum).sum())
 
+        alpha_str = f'{alpha_val:.2f}' if np.isfinite(alpha_val) else 'NaN'
         if sd_val == 0:
-            action = 'Drop or replace'
-            rationale = '100% ceiling (zero variance across all 91 ratings)'
+            action = 'Zero variance in sample (possible pass/fail floor gate)'
+            rationale = (
+                '100% ceiling across all 91 ratings; likely a pass/fail gate in this '
+                'pre-selected A2 sample rather than a redundant item'
+            )
         elif pct_max >= 95.0 or var_17 == 0.0:
-            action = 'Drop or rescale (0–1 -> 0–2/3)'
+            action = 'Ceiling-bound in sample (possible pass/fail gate)'
             source = 'E1-only non-max' if other_nonmax == 0 else 'near-ceiling'
-            rationale = f'{pct_max:.1f}% at max ({source}); {var_17:.1f}% variance excl. {outlier_label}'
+            rationale = (
+                f'{pct_max:.1f}% at max ({source}); {var_17:.1f}% variance excl. {outlier_label}; '
+                'insufficient failing cases to evaluate discrimination'
+            )
         elif pct_max >= 85.0:
-            action = 'Review / consider finer scale'
-            rationale = f'{pct_max:.1f}% at max; modest variance share ({var_17:.1f}% excl. {outlier_label})'
+            action = 'High ceiling; monitor reliability'
+            rationale = (
+                f'{pct_max:.1f}% at max; {var_17:.1f}% var share excl. {outlier_label}; '
+                f'alpha={alpha_str}'
+            )
         elif np.isfinite(alpha_val) and alpha_val < 0.30:
-            action = 'Keep core; refine descriptors & calibrate'
-            rationale = f'Major discriminator ({var_17:.1f}% var share excl. {outlier_label}) but low alpha ({alpha_val:.2f})'
+            action = 'Core discriminator — prioritize rater/descriptor calibration'
+            rationale = (
+                f'Major discriminator ({var_17:.1f}% var share excl. {outlier_label}) '
+                f'with low inter-rater alpha ({alpha_str})'
+            )
         else:
-            action = 'Keep'
-            rationale = f'Active discriminator ({var_17:.1f}% var share excl. {outlier_label}); alpha={alpha_val:.2f}'
+            action = 'Active discriminator'
+            rationale = (
+                f'Active discriminator ({var_17:.1f}% var share excl. {outlier_label}); '
+                f'alpha={alpha_str}'
+            )
 
         rec_rows.append({
             'Criterion': criterion,
@@ -1911,11 +2004,11 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
             'Alpha ord': alpha_val,
             'Var % (18)': var_18,
             f'Var % (excl {outlier_label})': var_17,
-            'Recommendation': action,
+            'Diagnostic status': action,
             'Rationale': rationale,
         })
     df_recommendations = pd.DataFrame(rec_rows)
-    print('Concrete rubric recommendations:')
+    print('Expert rubric diagnostic summary (criterion removal deferred per team agreement):')
     print(df_recommendations.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
     # Figure E3: Variance shares with vs without outlier
@@ -1980,7 +2073,8 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
 
 
 def student_expert_detailed_alignment(
-    df_ratings, df_expert_ratings, label_map=None, output_dir=Path('outputs')
+    df_ratings, df_expert_ratings, label_map=None, output_dir=Path('outputs'),
+    n_boot=2000, seed=42,
 ):
     """Correlate student domains with expert subscores and individual criteria, and compare disagreement."""
     output_dir = Path(output_dir)
@@ -2003,6 +2097,32 @@ def student_expert_detailed_alignment(
         [col for _, col in summary_cols] + EXPERT_CRITERIA
     ].mean().reindex(student_keys)
 
+    rng = np.random.default_rng(seed)
+
+    def _corr_with_boot_ci(x, y):
+        valid = np.isfinite(x) & np.isfinite(y)
+        x_v, y_v = x[valid], y[valid]
+        if len(x_v) < 2 or np.unique(x_v).size <= 1 or np.unique(y_v).size <= 1:
+            return np.nan, 'NaN', np.nan, 'NaN'
+        tau = float(stats.kendalltau(x_v, y_v, variant='b').statistic)
+        rho = float(stats.spearmanr(x_v, y_v).statistic)
+        boot_tau, boot_rho = [], []
+        for _ in range(n_boot):
+            indices = rng.choice(len(x_v), len(x_v), replace=True)
+            xb, yb = x_v[indices], y_v[indices]
+            if np.unique(xb).size > 1 and np.unique(yb).size > 1:
+                boot_tau.append(stats.kendalltau(xb, yb, variant='b').statistic)
+                boot_rho.append(stats.spearmanr(xb, yb).statistic)
+        tau_ci_str = (
+            f'[{np.nanpercentile(boot_tau, 2.5):.3f}, {np.nanpercentile(boot_tau, 97.5):.3f}]'
+            if boot_tau else 'NaN'
+        )
+        rho_ci_str = (
+            f'[{np.nanpercentile(boot_rho, 2.5):.3f}, {np.nanpercentile(boot_rho, 97.5):.3f}]'
+            if boot_rho else 'NaN'
+        )
+        return tau, tau_ci_str, rho, rho_ci_str
+
     rows = []
     # Summary subscores
     for label, col in summary_cols:
@@ -2016,8 +2136,11 @@ def student_expert_detailed_alignment(
         }
         for domain in DOMAINS:
             x = student_means[domain].to_numpy(dtype=float)
-            row[f'{DOMAIN_LABELS[domain]} tau-b'] = float(stats.kendalltau(x, y, variant='b').statistic)
-            row[f'{DOMAIN_LABELS[domain]} rho'] = float(stats.spearmanr(x, y).statistic)
+            tau, tau_ci, rho, rho_ci = _corr_with_boot_ci(x, y)
+            row[f'{DOMAIN_LABELS[domain]} tau-b'] = tau
+            row[f'{DOMAIN_LABELS[domain]} tau-b 95% CI'] = tau_ci
+            row[f'{DOMAIN_LABELS[domain]} rho'] = rho
+            row[f'{DOMAIN_LABELS[domain]} rho 95% CI'] = rho_ci
         rows.append(row)
 
     # Individual expert criteria
@@ -2042,15 +2165,23 @@ def student_expert_detailed_alignment(
         for domain in DOMAINS:
             if n_below == 0:
                 row[f'{DOMAIN_LABELS[domain]} tau-b'] = np.nan
+                row[f'{DOMAIN_LABELS[domain]} tau-b 95% CI'] = 'NaN'
                 row[f'{DOMAIN_LABELS[domain]} rho'] = np.nan
+                row[f'{DOMAIN_LABELS[domain]} rho 95% CI'] = 'NaN'
             else:
                 x = student_means[domain].to_numpy(dtype=float)
-                row[f'{DOMAIN_LABELS[domain]} tau-b'] = float(stats.kendalltau(x, y, variant='b').statistic)
-                row[f'{DOMAIN_LABELS[domain]} rho'] = float(stats.spearmanr(x, y).statistic)
+                tau, tau_ci, rho, rho_ci = _corr_with_boot_ci(x, y)
+                row[f'{DOMAIN_LABELS[domain]} tau-b'] = tau
+                row[f'{DOMAIN_LABELS[domain]} tau-b 95% CI'] = tau_ci
+                row[f'{DOMAIN_LABELS[domain]} rho'] = rho
+                row[f'{DOMAIN_LABELS[domain]} rho 95% CI'] = rho_ci
         rows.append(row)
 
     df_detail_alignment = pd.DataFrame(rows)
-    print('Detailed student–expert criterion alignment (N = 8 overlapping recordings):')
+    print(
+        'Detailed student–expert criterion alignment (N = 8 overlapping recordings; '
+        f'{n_boot}-resample recording-bootstrap 95% CIs added per team call due to N=8 and coarse 0–1/0–2 expert scales):'
+    )
     print(df_detail_alignment.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
 
     # Disagreement comparison across the 8 recordings
