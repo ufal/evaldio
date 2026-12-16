@@ -1350,6 +1350,151 @@ def parallel_panel_reliability_analysis(
     return result
 
 
+def parallel_panel_icc_validation(
+        df_student_ratings, df_parallel_panel_reliability,
+        output_dir=Path('outputs'), panel_sizes=None):
+    if panel_sizes is None:
+        panel_sizes = [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+    panel_sizes = list(panel_sizes)
+    if (
+        not panel_sizes
+        or len(set(panel_sizes)) != len(panel_sizes)
+        or any(
+            not isinstance(size, (int, np.integer)) or size < 1
+            for size in panel_sizes
+        )
+    ):
+        raise ValueError('Panel sizes must be unique positive integers')
+    required_columns = {
+        'Correlation', 'Rater Group', 'Panel Size', 'Median Reliability',
+        '95% CI lower', '95% CI upper',
+    }
+    if not required_columns.issubset(df_parallel_panel_reliability.columns):
+        raise ValueError('Parallel-panel results are missing required reliability columns')
+
+    df_validation = (
+        df_parallel_panel_reliability.loc[
+            df_parallel_panel_reliability['Correlation'].eq('Pearson')
+            & df_parallel_panel_reliability['Rater Group'].eq('Students')
+            & df_parallel_panel_reliability['Panel Size'].isin(panel_sizes)
+        ]
+        .set_index('Panel Size')
+        .reindex(panel_sizes)
+    )
+    if df_validation['Median Reliability'].isna().any():
+        raise ValueError('The empirical student bootstrap is missing a requested panel size')
+
+    student_matrix = (
+        df_student_ratings
+        .pivot(index='Recording', columns='Rater', values='Overall_Proficiency')
+        .sort_index()
+        .to_numpy(dtype=float)
+    )
+    if student_matrix.shape != (8, 90) or not np.isfinite(student_matrix).all():
+        raise ValueError(
+            'ICC validation requires the complete 90-student by 8-recording matrix'
+        )
+
+    n_recordings, n_students = student_matrix.shape
+    grand_mean = student_matrix.mean()
+    ms_speaker = n_students * np.square(
+        student_matrix.mean(axis=1) - grand_mean
+    ).sum() / (n_recordings - 1)
+    ms_rater = n_recordings * np.square(
+        student_matrix.mean(axis=0) - grand_mean
+    ).sum() / (n_students - 1)
+    residuals = (
+        student_matrix
+        - student_matrix.mean(axis=1, keepdims=True)
+        - student_matrix.mean(axis=0, keepdims=True)
+        + grand_mean
+    )
+    ms_error = np.square(residuals).sum() / ((n_recordings - 1) * (n_students - 1))
+    sigma2_speaker = (ms_speaker - ms_error) / n_students
+    sigma2_rater = (ms_rater - ms_error) / n_recordings
+    sigma2_error = ms_error
+    icc21_anova, _ = compute_icc(student_matrix)
+    icc21_from_components = sigma2_speaker / (
+        sigma2_speaker + sigma2_rater + sigma2_error
+    )
+    if not np.isclose(icc21_anova, icc21_from_components):
+        raise ValueError('Variance-component ICC(2,1) does not match compute_icc')
+
+    panel_size_values = np.asarray(panel_sizes, dtype=int)
+    df_validation['ICC_anova'] = sigma2_speaker / (
+        sigma2_speaker + (sigma2_rater + sigma2_error) / panel_size_values
+    )
+    df_validation['Delta'] = (
+        df_validation['Median Reliability'] - df_validation['ICC_anova']
+    )
+    mae = df_validation['Delta'].abs().mean()
+    max_abs_delta = df_validation['Delta'].abs().max()
+    print('Theoretical ANOVA variance components (single-rater):')
+    print(pd.Series({
+        'sigma^2_speaker': sigma2_speaker,
+        'sigma^2_rater': sigma2_rater,
+        'sigma^2_error': sigma2_error,
+        'ICC(2,1)': icc21_anova,
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print('\nEmpirical bootstrap vs. theoretical ICC(2,m):')
+    print(df_validation[[
+        'ICC_anova', 'Median Reliability', '95% CI lower', '95% CI upper', 'Delta'
+    ]].rename(columns={
+        'ICC_anova': 'ICC_anova(2,m)',
+        'Median Reliability': 'ICC_emp(m)',
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print(
+        f'\nValidation discrepancy: MAE = {mae:.4f}; '
+        f'Max |Delta| = {max_abs_delta:.4f}.'
+    )
+
+    fig, (ax_top, ax_bottom) = plt.subplots(
+        2, 1, figsize=(9, 7.5), sharex=True,
+        gridspec_kw={'height_ratios': [2, 1]},
+    )
+    empirical = df_validation['Median Reliability'].to_numpy(dtype=float)
+    ci_lower = df_validation['95% CI lower'].to_numpy(dtype=float)
+    ci_upper = df_validation['95% CI upper'].to_numpy(dtype=float)
+    theoretical = df_validation['ICC_anova'].to_numpy(dtype=float)
+    delta = df_validation['Delta'].to_numpy(dtype=float)
+    ax_top.plot(
+        panel_sizes, theoretical, color='#D55E00', linewidth=2.2,
+        label='Theoretical ANOVA ICC(2,m)',
+    )
+    ax_top.plot(
+        panel_sizes, empirical, color='#0072B2', linewidth=1.8,
+        linestyle='--', marker='o', label='Empirical bootstrap median',
+    )
+    ax_top.fill_between(
+        panel_sizes, ci_lower, ci_upper, color='#0072B2', alpha=0.16,
+        label='Empirical 95% bootstrap CI',
+    )
+    ax_top.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
+    ax_top.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
+    ax_top.set_ylabel('Inter-Rater Reliability / ICC')
+    ax_top.set_ylim(0, 1)
+    ax_top.set_title('A. Empirical bootstrap calibration against theoretical ANOVA ICC')
+    ax_top.legend(loc='lower right', fontsize=8)
+    ax_bottom.axhline(0, color='#7F7F7F', linestyle='--', linewidth=1)
+    ax_bottom.plot(panel_sizes, delta, color='#009E73', marker='o', linewidth=1.8)
+    ax_bottom.set_ylabel('Delta (ICC_emp - ICC_anova)')
+    ax_bottom.set_xlabel('Student Panel Size (m)')
+    delta_limit = max(0.02, max_abs_delta * 1.15)
+    ax_bottom.set_ylim(-delta_limit, delta_limit)
+    ax_bottom.set_title('B. Empirical-minus-theoretical residual')
+    ax_bottom.text(
+        0.02, 0.95, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
+        transform=ax_bottom.transAxes, va='top',
+        bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
+    )
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_dir / 'fig_supp_icc_validation.png', dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    return df_validation
+
+
 def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
     data = df_ratings[['Rater', 'Recording', 'Overall_Proficiency']].dropna().copy()
     data['y_norm'] = (data['Overall_Proficiency'] - 1) / 9
