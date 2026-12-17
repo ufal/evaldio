@@ -1735,10 +1735,6 @@ def parallel_panel_icc_validation(
     )
     ax1.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
     ax1.axhline(0.90, color='#666666', linestyle=':', linewidth=1, label='ICC = 0.90')
-    ax2.axhline(
-        0, color='#7F7F7F', linestyle='--', linewidth=1,
-        label='Zero residual difference',
-    )
     ax2.plot(
         panel_size_values, delta_emp_anova, color='#CC79A7', linestyle='-.',
         marker='D', markersize=4, linewidth=1.5,
@@ -1758,7 +1754,9 @@ def parallel_panel_icc_validation(
     delta_min = min(0, float(delta_emp_anova.min()), float(delta_lmm_anova.min()))
     delta_max = max(0, float(delta_emp_anova.max()), float(delta_lmm_anova.max()))
     delta_padding = max(0.01, (delta_max - delta_min) * 0.08)
-    ax2.set_ylim(delta_min - delta_padding, delta_max + delta_padding)
+    delta_upper = delta_max + delta_padding
+    delta_lower = min(delta_min - delta_padding, -delta_upper / 3)
+    ax2.set_ylim(delta_lower, delta_upper)
     ax1.set_title('Empirical, ANOVA, and LMM parallel-panel ICC validation')
     handles, labels = ax1.get_legend_handles_labels()
     delta_handles, delta_labels = ax2.get_legend_handles_labels()
