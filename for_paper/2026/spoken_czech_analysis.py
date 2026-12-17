@@ -1448,43 +1448,55 @@ def parallel_panel_icc_validation(
         f'Max |Delta| = {max_abs_delta:.4f}.'
     )
 
-    fig, (ax_top, ax_bottom) = plt.subplots(
-        2, 1, figsize=(9, 7.5), sharex=True,
-        gridspec_kw={'height_ratios': [2, 1]},
-    )
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    delta_ax = ax.twinx()
     empirical = df_validation['Median Reliability'].to_numpy(dtype=float)
     ci_lower = df_validation['95% CI lower'].to_numpy(dtype=float)
     ci_upper = df_validation['95% CI upper'].to_numpy(dtype=float)
     theoretical = df_validation['ICC_anova'].to_numpy(dtype=float)
     delta = df_validation['Delta'].to_numpy(dtype=float)
-    ax_top.plot(
-        panel_sizes, theoretical, color='#D55E00', linewidth=2.2,
+    ax.plot(
+        panel_size_values, theoretical, color='#D55E00', linewidth=2.2,
         label='Theoretical ANOVA ICC(2,m)',
     )
-    ax_top.plot(
-        panel_sizes, empirical, color='#0072B2', linewidth=1.8,
+    ax.plot(
+        panel_size_values, empirical, color='#0072B2', linewidth=1.8,
         linestyle='--', marker='o', label='Empirical bootstrap median',
     )
-    ax_top.fill_between(
-        panel_sizes, ci_lower, ci_upper, color='#0072B2', alpha=0.16,
+    ax.fill_between(
+        panel_size_values, ci_lower, ci_upper, color='#0072B2', alpha=0.16,
         label='Empirical 95% bootstrap CI',
     )
-    ax_top.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
-    ax_top.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
-    ax_top.set_ylabel('Inter-Rater Reliability / ICC')
-    ax_top.set_ylim(0, 1)
-    ax_top.set_title('A. Empirical bootstrap calibration against theoretical ANOVA ICC')
-    ax_top.legend(loc='lower right', fontsize=8)
-    ax_bottom.axhline(0, color='#7F7F7F', linestyle='--', linewidth=1)
-    ax_bottom.plot(panel_sizes, delta, color='#009E73', marker='o', linewidth=1.8)
-    ax_bottom.set_ylabel('Delta (ICC_emp - ICC_anova)')
-    ax_bottom.set_xlabel('Student Panel Size (m)')
-    delta_limit = max(0.02, max_abs_delta * 1.15)
-    ax_bottom.set_ylim(-delta_limit, delta_limit)
-    ax_bottom.set_title('B. Empirical-minus-theoretical residual')
-    ax_bottom.text(
-        0.02, 0.95, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
-        transform=ax_bottom.transAxes, va='top',
+    ax.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
+    ax.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
+    delta_ax.axhline(0, color='#7F7F7F', linestyle='--', linewidth=1)
+    delta_ax.plot(
+        panel_size_values, delta, color='#CC79A7', linestyle='-.',
+        marker='D', markersize=4, linewidth=1.5, label='Delta (empirical - ANOVA)',
+    )
+    ax.set_ylabel('Inter-Rater Reliability / ICC')
+    delta_ax.set_ylabel('Delta (ICC_emp - ICC_anova)', color='#9A4C7A')
+    delta_ax.tick_params(axis='y', labelcolor='#9A4C7A')
+    ax.set_xlabel('Student Panel Size (m)')
+    icc_min = min(float(ci_lower.min()), float(theoretical.min()), float(empirical.min()))
+    icc_max = max(float(ci_upper.max()), float(theoretical.max()), float(empirical.max()))
+    icc_padding = max(0.02, (icc_max - icc_min) * 0.08)
+    ax.set_ylim(max(0, icc_min - icc_padding), min(1, icc_max + icc_padding))
+    x_padding = max(1, (panel_size_values.max() - panel_size_values.min()) * 0.04)
+    ax.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
+    ax.set_xticks(panel_size_values)
+    delta_limit = max(0.005, max_abs_delta * 1.2)
+    delta_ax.set_ylim(-delta_limit, delta_limit)
+    ax.set_title('Empirical and ANOVA parallel-panel ICC validation')
+    handles, labels = ax.get_legend_handles_labels()
+    delta_handles, delta_labels = delta_ax.get_legend_handles_labels()
+    ax.legend(
+        handles + delta_handles, labels + delta_labels,
+        loc='upper left', ncol=2, fontsize=8,
+    )
+    ax.text(
+        0.98, 0.03, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
+        transform=ax.transAxes, ha='right', va='bottom',
         bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
     )
     fig.tight_layout()
