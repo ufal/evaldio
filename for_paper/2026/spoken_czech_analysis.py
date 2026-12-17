@@ -1350,6 +1350,202 @@ def parallel_panel_reliability_analysis(
     return result
 
 
+def _fit_lmm_variance_components(ratings, panel_name):
+    import statsmodels.formula.api as smf
+
+    data = ratings[['recording_id', 'rater_id', 'score']].copy()
+    data['score'] = pd.to_numeric(data['score'], errors='raise')
+    data = data.dropna(subset=['recording_id', 'rater_id', 'score'])
+    if data.empty or not np.isfinite(data['score'].to_numpy(dtype=float)).all():
+        raise ValueError(f'{panel_name} ratings must contain finite scores and IDs')
+    if data['recording_id'].nunique() < 2 or data['rater_id'].nunique() < 2:
+        raise ValueError(f'{panel_name} ratings need at least two recordings and raters')
+
+    model = smf.mixedlm(
+        'score ~ 1',
+        data,
+        groups=np.ones(len(data)),
+        re_formula='0',
+        vc_formula={
+            'speaker': '0 + C(recording_id)',
+            'rater': '0 + C(rater_id)',
+        },
+    )
+    result = None
+    fit_errors = []
+    for optimizer in ('lbfgs', 'powell'):
+        try:
+            candidate = model.fit(reml=True, method=optimizer, disp=False)
+            if candidate.converged:
+                result = candidate
+                break
+            fit_errors.append(f'{optimizer} did not converge')
+        except Exception as error:
+            fit_errors.append(f'{optimizer}: {error}')
+    if result is None:
+        raise RuntimeError(
+            f'{panel_name} REML mixed model failed to converge '
+            f'({"; ".join(fit_errors)})'
+        )
+
+    variance_components = dict(zip(
+        result.model.exog_vc.names, result.vcomp
+    ))
+    return {
+        'sigma2_speaker': float(variance_components['speaker']),
+        'sigma2_rater': float(variance_components['rater']),
+        'sigma2_error': float(result.scale),
+    }
+
+
+def lmm_panel_icc_analysis(
+        df_student_ratings, df_expert_ratings, df_parallel_panel_reliability,
+        output_dir=Path('outputs')):
+    required_columns = {
+        'Correlation', 'Rater Group', 'Panel Size', 'Median Reliability',
+        '95% CI lower', '95% CI upper',
+    }
+    if not required_columns.issubset(df_parallel_panel_reliability.columns):
+        raise ValueError('Parallel-panel results are missing required reliability columns')
+
+    student_ratings = df_student_ratings[
+        ['Recording', 'Rater', 'Overall_Proficiency']
+    ].rename(columns={
+        'Recording': 'recording_id',
+        'Rater': 'rater_id',
+        'Overall_Proficiency': 'score',
+    })
+    expert_ratings = df_expert_ratings[
+        ['Recording', 'expert id', 'Expert_Task2_Global_Percent']
+    ].rename(columns={
+        'Recording': 'recording_id',
+        'expert id': 'rater_id',
+        'Expert_Task2_Global_Percent': 'score',
+    })
+    expert_group = (
+        f'Experts ({df_expert_ratings["Recording"].nunique()} recordings)'
+    )
+    panels = [
+        ('Students', student_ratings),
+        (expert_group, expert_ratings),
+    ]
+
+    component_rows = []
+    comparison_frames = []
+    for panel_name, ratings in panels:
+        components = _fit_lmm_variance_components(ratings, panel_name)
+        sigma2_speaker = components['sigma2_speaker']
+        sigma2_rater = components['sigma2_rater']
+        sigma2_error = components['sigma2_error']
+        denominator = sigma2_speaker + sigma2_rater + sigma2_error
+        icc21 = sigma2_speaker / denominator if denominator > 0 else np.nan
+        component_rows.append({
+            'Rater Group': panel_name,
+            'sigma^2_speaker': sigma2_speaker,
+            'sigma^2_rater': sigma2_rater,
+            'sigma^2_error': sigma2_error,
+            'ICC(2,1)': icc21,
+        })
+
+        empirical = df_parallel_panel_reliability.loc[
+            df_parallel_panel_reliability['Correlation'].eq('Pearson')
+            & df_parallel_panel_reliability['Rater Group'].eq(panel_name)
+        ].copy()
+        if empirical.empty or empirical['Median Reliability'].isna().any():
+            raise ValueError(
+                f'Pearson bootstrap results are missing or undefined for {panel_name}'
+            )
+        panel_sizes = pd.to_numeric(empirical['Panel Size'], errors='raise')
+        if panel_sizes.le(0).any():
+            raise ValueError('Panel sizes must be positive')
+        empirical['LMM ICC(2,p)'] = sigma2_speaker / (
+            sigma2_speaker
+            + (sigma2_rater + sigma2_error) / panel_sizes.to_numpy(dtype=float)
+        )
+        empirical['Delta (bootstrap - LMM)'] = (
+            empirical['Median Reliability'] - empirical['LMM ICC(2,p)']
+        )
+        comparison_frames.append(empirical[[
+            'Rater Group', 'Panel Size', 'LMM ICC(2,p)', 'Median Reliability',
+            '95% CI lower', '95% CI upper', 'Delta (bootstrap - LMM)',
+        ]])
+
+    df_components = pd.DataFrame(component_rows)
+    df_comparison = pd.concat(comparison_frames, ignore_index=True).sort_values(
+        ['Rater Group', 'Panel Size']
+    )
+    print('REML LMM variance components and single-rater reliability:')
+    print(df_components.to_string(
+        index=False, float_format=lambda value: f'{value:.4f}'
+    ))
+    print('\nEmpirical bootstrap vs. infinite-population LMM ICC(2,p):')
+    print(df_comparison.to_string(
+        index=False, float_format=lambda value: f'{value:.4f}'
+    ))
+
+    component_by_group = df_components.set_index('Rater Group')
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.5), sharey=True)
+    for ax, (panel_name, _) in zip(axes, panels):
+        empirical = df_comparison.loc[
+            df_comparison['Rater Group'].eq(panel_name)
+        ].sort_values('Panel Size')
+        panel_sizes = empirical['Panel Size'].to_numpy(dtype=int)
+        components = component_by_group.loc[panel_name]
+        theory_sizes = np.arange(1, panel_sizes.max() + 1)
+        theoretical = components['sigma^2_speaker'] / (
+            components['sigma^2_speaker']
+            + (
+                components['sigma^2_rater']
+                + components['sigma^2_error']
+            ) / theory_sizes
+        )
+        ax.plot(
+            theory_sizes, theoretical, color='#D55E00', linewidth=2.2,
+            label='REML LMM theoretical ICC(2,p)',
+        )
+        ax.plot(
+            panel_sizes, empirical['Median Reliability'], color='#0072B2',
+            linestyle='--', marker='o', linewidth=1.8,
+            label='Empirical bootstrap median',
+        )
+        ax.fill_between(
+            panel_sizes, empirical['95% CI lower'], empirical['95% CI upper'],
+            color='#0072B2', alpha=0.16, label='Empirical 95% bootstrap CI',
+        )
+        ax.axhline(
+            0.80, color='#7F7F7F', linestyle=':', linewidth=1,
+            label='ICC = 0.80',
+        )
+        ax.axhline(
+            0.90, color='#009E73', linestyle=':', linewidth=1,
+            label='ICC = 0.90',
+        )
+        ax.set_title(panel_name)
+        ax.set_xlabel('Panel size (p)')
+        ax.set_xlim(0, panel_sizes.max() + 1)
+        ax.set_ylim(0, 1)
+        ax.set_xticks(panel_sizes)
+        ax.grid(axis='y', alpha=0.2)
+        ax.legend(fontsize=8, loc='lower right')
+    axes[0].set_ylabel('Reliability')
+    fig.suptitle('Empirical and LMM theoretical parallel-panel reliability')
+    fig.text(
+        0.5, 0.015,
+        'LMM projects infinite-population reliability without finite-pool '
+        'rater collision.',
+        ha='center', fontsize=9,
+    )
+    fig.tight_layout(rect=(0, 0.05, 1, 0.94))
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _save_figure(
+        fig, output_dir / 'fig_lmm_unbiased_icc.pdf',
+        dpi=300, bbox_inches='tight',
+    )
+    plt.close(fig)
+    return df_components, df_comparison
+
+
 def parallel_panel_icc_validation(
         df_student_ratings, df_parallel_panel_reliability,
         output_dir=Path('outputs'), panel_sizes=None):
