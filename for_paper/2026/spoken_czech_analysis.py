@@ -1511,7 +1511,7 @@ def parallel_panel_icc_validation(
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    _save_figure(fig, output_dir / 'fig_supp_icc_validation.pdf', dpi=300, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'icc_empirical_anova_validation.pdf', dpi=300, bbox_inches='tight')
     plt.close(fig)
     return df_validation
 
