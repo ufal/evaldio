@@ -1169,9 +1169,6 @@ def parallel_panel_reliability_analysis(
         expert_result = correlation_result[
             correlation_result['Rater Group'].eq(expert_group_name)
         ]
-        expert_sensitivity_result = correlation_result[
-            correlation_result['Rater Group'].eq(sensitivity_group_name)
-        ]
         fig, ax = plt.subplots(figsize=(10, 6))
         ax.plot(
             student_result['Panel Size'], student_result['Median Reliability'],
@@ -1190,12 +1187,6 @@ def parallel_panel_reliability_analysis(
             expert_result['Panel Size'], expert_result['95% CI lower'],
             expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
         )
-        ax.plot(
-            expert_sensitivity_result['Panel Size'],
-            expert_sensitivity_result['Median Reliability'],
-            color='#CC79A7', linewidth=2, linestyle=':', marker='D',
-            label=f'Adult experts ({len(shared_recordings)} shared recordings)',
-        )
         ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='Acceptable reliability (0.80)')
         ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
@@ -1208,7 +1199,7 @@ def parallel_panel_reliability_analysis(
         )
         ax.set_ylabel(y_label)
         ax.set_xlim(0, max(student_panel_sizes) + 3)
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0.4, 1)
         ax.text(
             0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
             va='bottom',
