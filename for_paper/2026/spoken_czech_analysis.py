@@ -394,7 +394,7 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'))
     )
     fig.suptitle('Student rating distributions by recording and criterion', y=1.05)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
-    fig.savefig(output_dir / 'fig1_recording_profiles.png', dpi=150, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig1_recording_profiles.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_rater_summary, df_screening_sensitivity, df_recording_profiles
 
@@ -531,7 +531,7 @@ def expert_screening_and_profiles(
     fig.suptitle('Expert total-score distributions across all recordings', y=0.99)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(
-        output_dir / 'fig_expert_recording_profiles.png',
+        output_dir / 'fig_expert_recording_profiles.pdf',
         dpi=150, bbox_inches='tight'
     )
     plt.close(fig)
@@ -582,7 +582,7 @@ def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
     ax.set_title('Recording-level listener disagreement')
     fig.tight_layout()
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    fig.savefig(Path(output_dir) / 'recording_disagreement_heatmap.png', dpi=150, bbox_inches='tight')
+    fig.savefig(Path(output_dir) / 'recording_disagreement_heatmap.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_disagreement
 
@@ -697,7 +697,7 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
     ax.legend(ncol=2, fontsize=8)
     fig.tight_layout()
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    fig.savefig(Path(output_dir) / 'fig3_criterion_alignment.png', dpi=150, bbox_inches='tight')
+    fig.savefig(Path(output_dir) / 'fig3_criterion_alignment.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_table3, df_model
 
@@ -838,7 +838,7 @@ def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=100
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig1_bootstrap_alpha_distributions.png', dpi=150, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig1_bootstrap_alpha_distributions.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return summary
 
@@ -911,7 +911,7 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig2_panel_size_stability.png', dpi=150, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig2_panel_size_stability.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return result
 
@@ -1213,7 +1213,7 @@ def parallel_panel_reliability_analysis(
         fig.tight_layout()
         suffix = '' if correlation == 'Pearson' else '_spearman'
         fig.savefig(
-            output_dir / f'fig2_panel_size_calibration{suffix}.png',
+            output_dir / f'fig2_panel_size_calibration{suffix}.pdf',
             dpi=300, bbox_inches='tight',
         )
         plt.close(fig)
@@ -1243,7 +1243,7 @@ def parallel_panel_reliability_analysis(
     ax.legend(loc='lower right')
     fig.tight_layout()
     fig.savefig(
-        output_dir / 'fig2_student_criteria_panel_size.png',
+        output_dir / 'fig2_student_criteria_panel_size.pdf',
         dpi=300, bbox_inches='tight',
     )
     plt.close(fig)
@@ -1280,7 +1280,7 @@ def parallel_panel_reliability_analysis(
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
     fig.tight_layout()
     fig.savefig(
-        output_dir / 'fig2_expert_criteria_panel_size.png',
+        output_dir / 'fig2_expert_criteria_panel_size.pdf',
         dpi=300, bbox_inches='tight',
     )
     plt.close(fig)
@@ -1502,7 +1502,7 @@ def parallel_panel_icc_validation(
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig_supp_icc_validation.png', dpi=300, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig_supp_icc_validation.pdf', dpi=300, bbox_inches='tight')
     plt.close(fig)
     return df_validation
 
@@ -1561,7 +1561,7 @@ def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig3_mfrm_rater_calibration.png', dpi=150, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig3_mfrm_rater_calibration.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return result
 
@@ -1621,6 +1621,6 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs')):
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig4_scale_equating_bland_altman.png', dpi=150, bbox_inches='tight')
+    fig.savefig(output_dir / 'fig4_scale_equating_bland_altman.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return grouped
