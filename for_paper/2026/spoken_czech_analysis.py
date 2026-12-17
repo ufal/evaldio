@@ -1765,7 +1765,7 @@ def parallel_panel_icc_validation(
         loc='lower right', ncol=2, fontsize=8,
     )
     ax1.text(
-        0.02, 0.04,
+        0.09, 0.04,
         f'Emp vs. ANOVA: MAE = {mae_emp:.4f}, Max |Δ| = {max_delta_emp:.4f}\n'
         f'LMM vs. ANOVA: MAE = {mae_lmm:.4f}, Max |Δ| = {max_delta_lmm:.4f}',
         transform=ax1.transAxes, ha='left', va='bottom',
