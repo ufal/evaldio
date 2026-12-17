@@ -1481,7 +1481,7 @@ def parallel_panel_icc_validation(
     icc_min = min(float(ci_lower.min()), float(theoretical.min()), float(empirical.min()))
     icc_max = max(float(ci_upper.max()), float(theoretical.max()), float(empirical.max()))
     icc_padding = max(0.02, (icc_max - icc_min) * 0.08)
-    ax.set_ylim(0.2, min(1, icc_max + icc_padding))
+    ax.set_ylim(0.6, min(1, icc_max + icc_padding))
     x_padding = max(1, (panel_size_values.max() - panel_size_values.min()) * 0.04)
     ax.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
     ax.set_xticks(panel_size_values)
@@ -1495,7 +1495,7 @@ def parallel_panel_icc_validation(
         loc='lower right', ncol=2, fontsize=8,
     )
     ax.text(
-        0.98, 0.30, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
+        0.98, 0.15, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
         transform=ax.transAxes, ha='right', va='bottom',
         bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
     )
