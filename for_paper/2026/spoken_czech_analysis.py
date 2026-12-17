@@ -1354,7 +1354,7 @@ def parallel_panel_icc_validation(
         df_student_ratings, df_parallel_panel_reliability,
         output_dir=Path('outputs'), panel_sizes=None):
     if panel_sizes is None:
-        panel_sizes = [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+        panel_sizes = [1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
     panel_sizes = list(panel_sizes)
     if (
         not panel_sizes
