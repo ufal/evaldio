@@ -468,7 +468,7 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'),
 
 
 def expert_screening_and_profiles(
-    df_expert_ratings, df_student_ratings, output_dir=Path('outputs')
+    df_expert_ratings, df_student_ratings, output_dir=Path('outputs'), label_map=None
 ):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -536,7 +536,7 @@ def expert_screening_and_profiles(
     profile_rows = []
     for recording_key_value, group in df_expert_ratings.groupby('Recording_Key'):
         row = {
-            'Recording': group['Recording'].iloc[0],
+            'Recording': format_recording_label(recording_key_value, label_map) if label_map else group['Recording'].iloc[0],
             'Recording_Key': recording_key_value,
             'Shared with students': recording_key_value in common_recordings,
             'Expert ratings': group['expert id'].nunique(),
@@ -1295,6 +1295,11 @@ def parallel_panel_reliability_analysis(
         'Expert_Task2_Global_Percent': 'Task 2 + Global total (%)',
         'Expert_Full_Exam_Percent': 'Full exam total (%)',
     }
+    print('Expert parallel-panel reliability by criterion (Pearson):')
+    print(expert_criterion_result.groupby('Measure', sort=False).agg(
+        panel_sizes=('Panel Size', 'count'),
+        median_reliability=('Median Reliability', 'median'),
+    ).to_string(float_format=lambda value: f'{value:.3f}'))
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1396,10 @@ def parallel_panel_reliability_analysis(
         subset = expert_criterion_result[
             expert_criterion_result['Measure'].eq(measure)
         ]
+        if not subset['Median Reliability'].notna().any():
+            ax.plot([], [], color=color, linestyle=':', linewidth=1.2,
+                    label=f'{expert_criterion_labels[measure]} (constant)')
+            continue
         is_total = measure in {
             'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent'
         }
@@ -2028,6 +2037,7 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
         student_keys = set(df_student_ratings['Recording'].map(recording_key).dropna())
 
     e1_mask = df_expert_ratings['expert id'].eq(1)
+    has_e1 = bool(e1_mask.any())
     other_mask = ~e1_mask
     n_e1 = int(e1_mask.sum())
     n_other = int(other_mask.sum())
@@ -2053,7 +2063,7 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
             index='Recording_Key', columns='expert id', values=criterion
         ).to_numpy(dtype=float)
 
-        rows.append({
+        row = {
             'Criterion': criterion,
             'Scope': EXPERT_CRITERION_SCOPE[criterion],
             'Max': maximum,
@@ -2061,22 +2071,32 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
             'SD': float(values.std(ddof=1)),
             '% at max': float(values.eq(maximum).mean() * 100),
             'Score counts': counts_str,
-            f'E1 non-max (/{n_e1})': int(df_expert_ratings.loc[e1_mask, criterion].lt(maximum).sum()),
-            f'Others non-max (/{n_other})': int(df_expert_ratings.loc[other_mask, criterion].lt(maximum).sum()),
-            'Exact agr (all)': pairwise_exact_agreement(mat_all),
-            'Exact agr (excl E1)': pairwise_exact_agreement(mat_no1),
-            'Alpha ord (all)': krippendorff_alpha_ordinal(mat_all),
-            'Alpha ord (excl E1)': krippendorff_alpha_ordinal(mat_no1),
-            'Rec-mean SD (18)': float(rec_means_all[criterion].std(ddof=1)),
-            'Rec-mean SD (8 student)': (
-                float(rec_means_student[criterion].std(ddof=1))
-                if rec_means_student is not None
-                else np.nan
-            ),
-        })
+        }
+        if has_e1:
+            row[f'E1 non-max (/{n_e1})'] = int(df_expert_ratings.loc[e1_mask, criterion].lt(maximum).sum())
+            row[f'Others non-max (/{n_other})'] = int(df_expert_ratings.loc[other_mask, criterion].lt(maximum).sum())
+            row['Exact agr (all)'] = pairwise_exact_agreement(mat_all)
+            row['Exact agr (excl E1)'] = pairwise_exact_agreement(mat_no1)
+            row['Alpha ord (all)'] = krippendorff_alpha_ordinal(mat_all)
+            row['Alpha ord (excl E1)'] = krippendorff_alpha_ordinal(mat_no1)
+        else:
+            row[f'Non-max (/{len(df_expert_ratings)})'] = int(values.lt(maximum).sum())
+            row['Exact agr'] = pairwise_exact_agreement(mat_all)
+            row['Alpha ord'] = krippendorff_alpha_ordinal(mat_all)
+        row['Rec-mean SD (18)'] = float(rec_means_all[criterion].std(ddof=1))
+        row['Rec-mean SD (8 student)'] = (
+            float(rec_means_student[criterion].std(ddof=1))
+            if rec_means_student is not None
+            else np.nan
+        )
+        rows.append(row)
 
     df_summary = pd.DataFrame(rows)
-    print('Expert criterion summary (all 91 ratings across 18 recordings, 11 experts):')
+    print(
+        f"Expert criterion summary ({len(df_expert_ratings)} ratings across "
+        f"{df_expert_ratings['Recording_Key'].nunique()} recordings, "
+        f"{df_expert_ratings['expert id'].nunique()} experts):"
+    )
     print(df_summary.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
 
     scope_colors = {
@@ -2087,6 +2107,8 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
     }
     e1_col = f'E1 non-max (/{n_e1})'
     other_col = f'Others non-max (/{n_other})'
+    exact_col = 'Exact agr (all)' if has_e1 else 'Exact agr'
+    alpha_col = 'Alpha ord (all)' if has_e1 else 'Alpha ord'
     plot_df = df_summary.iloc[::-1].reset_index(drop=True)
     y = np.arange(len(plot_df))
 
@@ -2098,7 +2120,7 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
         tag = ''
         if row['% at max'] == 100.0:
             tag = ' (const.)'
-        elif row[other_col] == 0 and row[e1_col] > 0:
+        elif has_e1 and row[other_col] == 0 and row[e1_col] > 0:
             tag = ' (E1 only)'
         ax1.text(
             min(row['% at max'] + 1.0, 101.0), idx,
@@ -2114,10 +2136,10 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
 
     height = 0.36
     ax2.barh(
-        y + height / 2, plot_df['Exact agr (all)'], height=height,
+        y + height / 2, plot_df[exact_col], height=height,
         color='#4C72B0', alpha=0.88, label='Pairwise exact agreement'
     )
-    alpha_vals = plot_df['Alpha ord (all)'].to_numpy(dtype=float)
+    alpha_vals = plot_df[alpha_col].to_numpy(dtype=float)
     valid_alpha = np.isfinite(alpha_vals)
     ax2.barh(
         y[valid_alpha] - height / 2, alpha_vals[valid_alpha], height=height,
@@ -2139,7 +2161,7 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
 
     fig.suptitle('Expert Rubric Criteria: Ceiling Effects and Inter-Rater Agreement (N = 18 recordings)', y=1.01)
     fig.tight_layout()
-    fig.savefig(output_dir / 'fig_expert_1_criterion_distributions.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_expert_1_criterion_distributions.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_summary
 
@@ -2194,23 +2216,23 @@ def expert_rater_and_agreement_analysis(
         .reset_index(drop=True)
     )
 
-    subsets = [
-        ('All 18 recordings', df_work),
-        ('All 18 (excl. Expert 1)', df_work[df_work['expert id'].ne(1)]),
-        (f'17 recordings (excl. {outlier_label})', df_work[df_work['Recording_Key'].ne(outlier_key)]),
-        (
+    has_e1 = bool(df_work['expert id'].eq(1).any())
+    subsets = [('All 18 recordings', df_work)]
+    if has_e1:
+        subsets.append(('All 18 (excl. Expert 1)', df_work[df_work['expert id'].ne(1)]))
+    subsets.append((f'17 recordings (excl. {outlier_label})', df_work[df_work['Recording_Key'].ne(outlier_key)]))
+    if has_e1:
+        subsets.append((
             f'17 recordings (excl. {outlier_label} & E1)',
             df_work[df_work['Recording_Key'].ne(outlier_key) & df_work['expert id'].ne(1)],
-        ),
-    ]
+        ))
     if student_keys:
-        subsets.extend([
-            ('8 student-rated recordings', df_work[df_work['Recording_Key'].isin(student_keys)]),
-            (
+        subsets.append(('8 student-rated recordings', df_work[df_work['Recording_Key'].isin(student_keys)]))
+        if has_e1:
+            subsets.append((
                 '8 student-rated (excl. Expert 1)',
                 df_work[df_work['Recording_Key'].isin(student_keys) & df_work['expert id'].ne(1)],
-            ),
-        ])
+            ))
 
     agree_rows = []
     for subset_label, sub in subsets:
@@ -2231,9 +2253,7 @@ def expert_rater_and_agreement_analysis(
 
     rec_rows = []
     for rec_key, grp in df_work.groupby('Recording_Key'):
-        e1_rows = grp[grp['expert id'].eq(1)]
-        peer_rows = grp[grp['expert id'].ne(1)]
-        rec_rows.append({
+        row_rec = {
             'Recording': format_recording_label(rec_key, label_map),
             'In student set': rec_key in student_keys if student_keys else False,
             'N experts': len(grp),
@@ -2241,16 +2261,20 @@ def expert_rater_and_agreement_analysis(
             'Full Exam % SD': float(grp['Expert_Full_Exam_Percent'].std(ddof=1)),
             'Task2+Global % mean': float(grp['Expert_Task2_Global_Percent'].mean()),
             'Task2+Global % SD': float(grp['Expert_Task2_Global_Percent'].std(ddof=1)),
-            'Expert 1 Full (/23)': float(e1_rows['Expert_Full_Exam_Total'].iloc[0]) if not e1_rows.empty else np.nan,
-            'Peers mean Full (/23)': float(peer_rows['Expert_Full_Exam_Total'].mean()) if not peer_rows.empty else np.nan,
-        })
+        }
+        if has_e1:
+            e1_rows = grp[grp['expert id'].eq(1)]
+            peer_rows = grp[grp['expert id'].ne(1)]
+            row_rec['Expert 1 Full (/23)'] = float(e1_rows['Expert_Full_Exam_Total'].iloc[0]) if not e1_rows.empty else np.nan
+            row_rec['Peers mean Full (/23)'] = float(peer_rows['Expert_Full_Exam_Total'].mean()) if not peer_rows.empty else np.nan
+        rec_rows.append(row_rec)
     df_expert_recording_profiles = pd.DataFrame(rec_rows)
     df_expert_recording_profiles = df_expert_recording_profiles.iloc[
         sorted(range(len(df_expert_recording_profiles)),
                key=lambda idx: _label_sort_key(df_expert_recording_profiles.loc[idx, 'Recording']))
     ].reset_index(drop=True)
 
-    print('Expert strictness across 11 raters (peer-adjusted vs. same-recording experts):')
+    print(f"Expert strictness across {df_work['expert id'].nunique()} raters (peer-adjusted vs. same-recording experts):")
     print(df_expert_strictness.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
     print('\nExpert total-score inter-rater reliability (Krippendorff alpha):')
     print(df_total_agreement.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
@@ -2305,19 +2329,21 @@ def expert_rater_and_agreement_analysis(
     ax2.set_xlabel('Expert Task 2 + Global score (% of 14 max points)')
     ax2.set_title('Expert scores across all 18 recordings (* = student-rated)')
     from matplotlib.lines import Line2D
-    ax2.legend(
-        handles=[
-            Line2D([0], [0], color='#7F7F7F', marker='o', linestyle='none', label='Experts 2–11'),
-            Line2D([0], [0], color='#D55E00', marker='^', linestyle='none', label='Expert 1'),
-            Line2D([0], [0], color='#0072B2', marker='D', linestyle='none', label='Mean (student-rated)'),
-            Line2D([0], [0], color='#222222', marker='D', linestyle='none', label='Mean (expert-only)'),
-        ],
-        loc='lower left', fontsize=8
-    )
+    legend_e2 = [
+        Line2D([0], [0], color='#7F7F7F', marker='o', linestyle='none',
+               label='Experts 2–11' if has_e1 else 'Individual experts'),
+    ]
+    if has_e1:
+        legend_e2.append(Line2D([0], [0], color='#D55E00', marker='^', linestyle='none', label='Expert 1'))
+    legend_e2.extend([
+        Line2D([0], [0], color='#0072B2', marker='D', linestyle='none', label='Mean (student-rated)'),
+        Line2D([0], [0], color='#222222', marker='D', linestyle='none', label='Mean (expert-only)'),
+    ])
+    ax2.legend(handles=legend_e2, loc='lower left', fontsize=8)
 
     fig.suptitle('Expert Rater Calibration and Recording-Level Score Distributions', y=1.01)
     fig.tight_layout()
-    fig.savefig(output_dir / 'fig_expert_2_rater_strictness_and_recordings.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_expert_2_rater_strictness_and_recordings.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_expert_strictness, df_total_agreement, df_expert_recording_profiles
 
@@ -2409,6 +2435,7 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
     corr_rec_all = rec_means_all.corr(method='spearman')
     corr_rec_no_outlier = rec_means_no.corr(method='spearman')
 
+    n_exp_rows = len(df_expert_ratings)
     pair_rows = []
     for left, right in combinations(active_criteria, 2):
         rho_raw = float(corr_raw_rho.loc[left, right])
@@ -2421,8 +2448,8 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
             pair_rows.append({
                 'Criterion A': left,
                 'Criterion B': right,
-                'Raw rho (N=91)': rho_raw,
-                'Raw tau-b (N=91)': tau_raw,
+                f'Raw rho (N={n_exp_rows})': rho_raw,
+                f'Raw tau-b (N={n_exp_rows})': tau_raw,
                 'Rec-mean rho (N=18)': rho_18,
                 f'Rec-mean rho (N=17, excl {outlier_label})': rho_17,
             })
@@ -2440,6 +2467,7 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
     rec_rows = []
     contrib_lookup = df_contrib_full.set_index('Criterion')
     e1_mask = df_expert_ratings['expert id'].eq(1)
+    has_e1 = bool(e1_mask.any())
     other_mask = ~e1_mask
     for criterion in EXPERT_CRITERIA:
         values = df_expert_ratings[criterion]
@@ -2459,12 +2487,12 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
         if sd_val == 0:
             action = 'Zero variance in sample (possible pass/fail floor gate)'
             rationale = (
-                '100% ceiling across all 91 ratings; likely a pass/fail gate in this '
+                f'100% ceiling across all {n_exp_rows} ratings; likely a pass/fail gate in this '
                 'pre-selected A2 sample rather than a redundant item'
             )
         elif pct_max >= 95.0 or var_17 == 0.0:
             action = 'Ceiling-bound in sample (possible pass/fail gate)'
-            source = 'E1-only non-max' if other_nonmax == 0 else 'near-ceiling'
+            source = 'E1-only non-max' if (has_e1 and other_nonmax == 0) else 'near-ceiling'
             rationale = (
                 f'{pct_max:.1f}% at max ({source}); {var_17:.1f}% variance excl. {outlier_label}; '
                 'insufficient failing cases to evaluate discrimination'
@@ -2522,7 +2550,7 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
         ax.legend(loc='lower right', fontsize=8.5)
     fig.suptitle(f'Criterion Variance Contributions to Expert Total Score (Sensitivity to {outlier_label})', y=1.01)
     fig.tight_layout()
-    fig.savefig(output_dir / 'fig_expert_3_variance_contribution.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_expert_3_variance_contribution.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
 
     # Figure E4: Correlation heatmaps (N=18 vs N=17 excl outlier)
@@ -2558,7 +2586,7 @@ def expert_rubric_diagnostics(df_expert_ratings, label_map=None, output_dir=Path
     cbar = fig.colorbar(im, ax=[ax1, ax2], fraction=0.02, pad=0.02)
     cbar.set_label('Spearman rho')
     fig.suptitle('Expert Inter-Criterion Correlations (Zero-Variance Task1: Personal info Excluded)', y=1.02)
-    fig.savefig(output_dir / 'fig_expert_4_criterion_correlations.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_expert_4_criterion_correlations.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
 
     return df_contrib_full, df_contrib_t2g, corr_rec_all, corr_rec_no_outlier, df_recommendations
@@ -2685,11 +2713,8 @@ def student_expert_detailed_alignment(
     ).reindex(student_keys)
     exp_full_sd = df_exp8.groupby('Recording_Key')['Expert_Full_Exam_Percent'].std(ddof=1).reindex(student_keys)
 
-    df_exp8_no1 = df_exp8[df_exp8['expert id'].ne(1)]
-    exp_t2g_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Task2_Global_Percent'].std(ddof=1).reindex(student_keys)
-    exp_full_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Full_Exam_Percent'].std(ddof=1).reindex(student_keys)
-
-    df_disagreement_comp = pd.DataFrame({
+    has_e1 = bool(df_exp8['expert id'].eq(1).any())
+    disagree_dict = {
         'Recording': [format_recording_label(k, label_map) for k in student_keys],
         'Stu Comprehensibility SD': stu_sd['Comprehensibility'].to_numpy(),
         'Stu Foreign accent SD': stu_sd['Foreign_Accent'].to_numpy(),
@@ -2698,16 +2723,26 @@ def student_expert_detailed_alignment(
         'Exp T2+G SD (all)': exp_t2g_sd.to_numpy(),
         'Exp T2+G range (all)': exp_t2g_rng.to_numpy(),
         'Exp Full SD (all)': exp_full_sd.to_numpy(),
-        'Exp T2+G SD (excl E1)': exp_t2g_sd_no1.to_numpy(),
-        'Exp Full SD (excl E1)': exp_full_sd_no1.to_numpy(),
-    }).iloc[sorted(range(len(student_keys)), key=lambda i: _label_sort_key(format_recording_label(student_keys[i], label_map)))].reset_index(drop=True)
+    }
+    exp_disp_cols = ['Exp T2+G SD (all)', 'Exp Full SD (all)']
+    if has_e1:
+        df_exp8_no1 = df_exp8[df_exp8['expert id'].ne(1)]
+        exp_t2g_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Task2_Global_Percent'].std(ddof=1).reindex(student_keys)
+        exp_full_sd_no1 = df_exp8_no1.groupby('Recording_Key')['Expert_Full_Exam_Percent'].std(ddof=1).reindex(student_keys)
+        disagree_dict['Exp T2+G SD (excl E1)'] = exp_t2g_sd_no1.to_numpy()
+        disagree_dict['Exp Full SD (excl E1)'] = exp_full_sd_no1.to_numpy()
+        exp_disp_cols.extend(['Exp T2+G SD (excl E1)', 'Exp Full SD (excl E1)'])
+
+    df_disagreement_comp = pd.DataFrame(disagree_dict).iloc[
+        sorted(range(len(student_keys)), key=lambda i: _label_sort_key(format_recording_label(student_keys[i], label_map)))
+    ].reset_index(drop=True)
 
     print('\nRecording-level student vs. expert disagreement (N = 8):')
     print(df_disagreement_comp.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
     disp_corr_rows = []
     for stu_col in ['Stu Comprehensibility SD', 'Stu Foreign accent SD', 'Stu Overall prof SD']:
-        for exp_col in ['Exp T2+G SD (all)', 'Exp Full SD (all)', 'Exp T2+G SD (excl E1)', 'Exp Full SD (excl E1)']:
+        for exp_col in exp_disp_cols:
             disp_corr_rows.append({
                 'Student SD': stu_col,
                 'Expert SD': exp_col,
@@ -2743,27 +2778,35 @@ def student_expert_detailed_alignment(
                 ax.text(c_idx, r_idx, f'{val:.2f}{suffix}', ha='center', va='center', fontsize=8.5, color=txt_color)
     fig.colorbar(im, ax=ax, label='Spearman rho (N = 8 recordings)')
     ax.set_title('Student Domains vs. Expert Summary Scores and Individual Criteria')
-    fig.text(
-        0.5, -0.01,
-        '*(1/8): Criterion is at rubric max for 7/8 recordings and dips only on one recording (driven by Expert 1); identical rho = 0.58 is a ceiling artifact.',
-        ha='center', fontsize=8.5, style='italic'
-    )
+    if any(str(s).startswith('Degenerate') for s in statuses):
+        note_txt = (
+            '*(1/8): Criterion is at rubric max for 7/8 recordings and dips only on one recording '
+            + ('(driven by Expert 1); ' if has_e1 else '; ')
+            + 'identical rho = 0.58 is a ceiling artifact.'
+        )
+        fig.text(0.5, -0.01, note_txt, ha='center', fontsize=8.5, style='italic')
     fig.tight_layout()
-    fig.savefig(output_dir / 'fig_step6_student_expert_criteria.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_step6_student_expert_criteria.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
 
     # Disagreement comparison plot
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
     x_pos = np.arange(len(df_disagreement_comp))
-    w = 0.36
-    ax1.bar(
-        x_pos - w / 2, df_disagreement_comp['Exp T2+G SD (all)'], width=w,
-        color='#D55E00', alpha=0.85, label='Expert T2+G SD (all experts)'
-    )
-    ax1.bar(
-        x_pos + w / 2, df_disagreement_comp['Exp T2+G SD (excl E1)'], width=w,
-        color='#56B4E9', alpha=0.85, label='Expert T2+G SD (excl. Expert 1)'
-    )
+    if has_e1:
+        w = 0.36
+        ax1.bar(
+            x_pos - w / 2, df_disagreement_comp['Exp T2+G SD (all)'], width=w,
+            color='#D55E00', alpha=0.85, label='Expert T2+G SD (all experts)'
+        )
+        ax1.bar(
+            x_pos + w / 2, df_disagreement_comp['Exp T2+G SD (excl E1)'], width=w,
+            color='#56B4E9', alpha=0.85, label='Expert T2+G SD (excl. Expert 1)'
+        )
+    else:
+        ax1.bar(
+            x_pos, df_disagreement_comp['Exp T2+G SD (all)'], width=0.52,
+            color='#56B4E9', alpha=0.85, label='Expert T2+G SD (filtered panel)'
+        )
     ax1.set_xticks(x_pos, df_disagreement_comp['Recording'])
     ax1.set_ylabel('Expert Task 2 + Global SD (% pts)')
     ax1.set_title('Per-recording expert vs. student disagreement')
@@ -2780,31 +2823,852 @@ def student_expert_detailed_alignment(
     ax2.scatter(
         df_disagreement_comp['Stu Overall prof SD'],
         df_disagreement_comp['Exp T2+G SD (all)'],
-        color='#D55E00', s=60, label='All experts'
+        color='#D55E00' if has_e1 else '#0072B2',
+        s=60, label='All experts' if has_e1 else 'Filtered panel'
     )
-    ax2.scatter(
-        df_disagreement_comp['Stu Overall prof SD'],
-        df_disagreement_comp['Exp T2+G SD (excl E1)'],
-        color='#0072B2', marker='^', s=60, label='Excl. Expert 1'
-    )
+    if has_e1:
+        ax2.scatter(
+            df_disagreement_comp['Stu Overall prof SD'],
+            df_disagreement_comp['Exp T2+G SD (excl E1)'],
+            color='#0072B2', marker='^', s=60, label='Excl. Expert 1'
+        )
     for _, row in df_disagreement_comp.iterrows():
         ax2.annotate(
             row['Recording'],
             (row['Stu Overall prof SD'], row['Exp T2+G SD (all)']),
-            xytext=(5, 4), textcoords='offset points', fontsize=8, color='#D55E00'
+            xytext=(5, 4), textcoords='offset points', fontsize=8,
+            color='#D55E00' if has_e1 else '#0072B2'
         )
-        ax2.annotate(
-            row['Recording'],
-            (row['Stu Overall prof SD'], row['Exp T2+G SD (excl E1)']),
-            xytext=(5, -9), textcoords='offset points', fontsize=8, color='#0072B2'
-        )
+        if has_e1:
+            ax2.annotate(
+                row['Recording'],
+                (row['Stu Overall prof SD'], row['Exp T2+G SD (excl E1)']),
+                xytext=(5, -9), textcoords='offset points', fontsize=8, color='#0072B2'
+            )
     ax2.set_xlabel('Student Overall proficiency SD (1–10)')
     ax2.set_ylabel('Expert Task 2 + Global SD (% pts)')
     ax2.set_title('Student vs. expert dispersion across 8 recordings')
     ax2.legend(loc='upper right', fontsize=8.5)
 
     fig.tight_layout()
-    fig.savefig(output_dir / 'fig_step6_student_vs_expert_disagreement.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig_step6_student_vs_expert_disagreement.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
 
     return df_detail_alignment, df_disagreement_comp
+
+
+def student_aggregate_summary(df_ratings):
+    """Print overall student descriptive statistics across all ratings and across recording means."""
+    z_df = df_ratings.copy()
+    for domain in DOMAINS:
+        z_df[f'{domain}_Z'] = z_df.groupby('Rater')[domain].transform(
+            lambda s: (s - s.mean()) / s.std(ddof=0) if s.std(ddof=0) > 0 else 0.0
+        )
+
+    overall_rows = []
+    rec_summary_rows = []
+    rec_means = z_df.groupby('Recording')[DOMAINS].mean()
+    rec_z_means = z_df.groupby('Recording')[[f'{d}_Z' for d in DOMAINS]].mean()
+    for domain in DOMAINS:
+        vals = pd.to_numeric(df_ratings[domain], errors='coerce').dropna()
+        q25 = float(vals.quantile(0.25))
+        q75 = float(vals.quantile(0.75))
+        overall_rows.append({
+            'Criterion': DOMAIN_LABELS[domain],
+            'N': int(len(vals)),
+            'Mean': float(vals.mean()),
+            'SD': float(vals.std(ddof=1)),
+            'Median': float(vals.median()),
+            'Q25': q25,
+            'Q75': q75,
+            'IQR': q75 - q25,
+            'Min': float(vals.min()),
+            'Max': float(vals.max()),
+        })
+        rm = rec_means[domain]
+        rz = rec_z_means[f'{domain}_Z']
+        rec_summary_rows.append({
+            'Criterion': DOMAIN_LABELS[domain],
+            'Mean of rec means': float(rm.mean()),
+            'SD of rec means': float(rm.std(ddof=1)),
+            'Min rec mean': float(rm.min()),
+            'Max rec mean': float(rm.max()),
+            'Min rec Z-mean': float(rz.min()),
+            'Max rec Z-mean': float(rz.max()),
+        })
+
+    df_overall_student = pd.DataFrame(overall_rows)
+    df_rec_summary = pd.DataFrame(rec_summary_rows)
+    print(
+        f'Overall Student Descriptive Statistics Across All Recordings '
+        f'(N = {df_ratings["Rater"].nunique()} raters × {df_ratings["Recording"].nunique()} recordings '
+        f'= {len(df_ratings)} rating rows):'
+    )
+    print(df_overall_student.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    print('\nSummary Across the 8 Recording Means & Standardized Z-Scores:')
+    print(df_rec_summary.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    return df_overall_student, df_rec_summary
+
+
+def _robust_modified_z(series):
+    vals = np.asarray(series, dtype=float)
+    med = np.nanmedian(vals)
+    mad = np.nanmedian(np.abs(vals - med))
+    if mad > 0:
+        return 0.6745 * (vals - med) / mad
+    sd = np.nanstd(vals, ddof=1)
+    if sd > 0:
+        return (vals - np.nanmean(vals)) / sd
+    return np.zeros_like(vals)
+
+
+def expert_outlier_detection(
+    df_expert_ratings, label_map=None, output_dir=Path('outputs'), mad_z_threshold=2.5
+):
+    """Detect systematic outlier expert raters via leave-one-out peer deviations and alpha sensitivity."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    df_work = df_expert_ratings.copy()
+
+    peer_diff_t2g = pd.Series(index=df_work.index, dtype=float)
+    peer_diff_full = pd.Series(index=df_work.index, dtype=float)
+    peer_mean_t2g = pd.Series(index=df_work.index, dtype=float)
+    for _, grp in df_work.groupby('Recording_Key'):
+        for idx, row in grp.iterrows():
+            peers = grp[grp['expert id'].ne(row['expert id'])]
+            if not peers.empty:
+                pt2g = float(peers['Expert_Task2_Global_Total'].mean())
+                pfull = float(peers['Expert_Full_Exam_Total'].mean())
+                peer_mean_t2g.loc[idx] = pt2g
+                peer_diff_t2g.loc[idx] = float(row['Expert_Task2_Global_Total']) - pt2g
+                peer_diff_full.loc[idx] = float(row['Expert_Full_Exam_Total']) - pfull
+    df_work['Peer_diff_t2g'] = peer_diff_t2g
+    df_work['Peer_diff_full'] = peer_diff_full
+    df_work['Peer_mean_t2g'] = peer_mean_t2g
+
+    base_mat_t2g = df_work.pivot_table(
+        index='Recording_Key', columns='expert id', values='Expert_Task2_Global_Percent'
+    ).to_numpy(dtype=float)
+    base_mat_full = df_work.pivot_table(
+        index='Recording_Key', columns='expert id', values='Expert_Full_Exam_Percent'
+    ).to_numpy(dtype=float)
+    base_alpha_t2g = krippendorff_alpha_ordinal(base_mat_t2g)
+    base_alpha_full = krippendorff_alpha_ordinal(base_mat_full)
+
+    # Per-criterion peer deviations & sole-dissenter diagnostics
+    crit_dev_rows = []
+    for criterion in EXPERT_CRITERIA:
+        maximum = EXPERT_CRITERION_MAX[criterion]
+        mat_all_c = df_work.pivot_table(
+            index='Recording_Key', columns='expert id', values=criterion
+        ).to_numpy(dtype=float)
+        base_alpha_c = krippendorff_alpha_ordinal(mat_all_c)
+
+        per_exp = {int(eid): {'diffs': [], 'disagree': 0, 'sole_dissent': 0, 'n': 0}
+                   for eid in df_work['expert id'].unique()}
+        for _, grp in df_work.groupby('Recording_Key'):
+            for _, row in grp.iterrows():
+                eid = int(row['expert id'])
+                peers = grp[grp['expert id'].ne(eid)][criterion].to_numpy(dtype=float)
+                val = float(row[criterion])
+                per_exp[eid]['n'] += 1
+                if len(peers):
+                    per_exp[eid]['diffs'].append(val - float(np.mean(peers)))
+                    if val != float(np.median(peers)):
+                        per_exp[eid]['disagree'] += 1
+                    if np.unique(peers).size == 1 and val != peers[0]:
+                        per_exp[eid]['sole_dissent'] += 1
+
+        for eid, stats_dict in per_exp.items():
+            mat_no_e = df_work[df_work['expert id'].ne(eid)].pivot_table(
+                index='Recording_Key', columns='expert id', values=criterion
+            ).to_numpy(dtype=float)
+            alpha_no_e = krippendorff_alpha_ordinal(mat_no_e)
+            delta_alpha_c = (
+                alpha_no_e - base_alpha_c
+                if np.isfinite(alpha_no_e) and np.isfinite(base_alpha_c)
+                else np.nan
+            )
+            diffs_arr = np.asarray(stats_dict['diffs'], dtype=float)
+            n_rated = stats_dict['n']
+            crit_dev_rows.append({
+                'Expert ID': eid,
+                'Criterion': criterion,
+                'N rated': n_rated,
+                'Mean peer diff': float(np.mean(diffs_arr)) if len(diffs_arr) else np.nan,
+                'Norm peer diff (/max)': float(np.mean(diffs_arr) / maximum) if len(diffs_arr) else np.nan,
+                'Disagree rate (%)': float(100.0 * stats_dict['disagree'] / n_rated) if n_rated else np.nan,
+                'Sole dissent count': int(stats_dict['sole_dissent']),
+                'Delta alpha_ord': delta_alpha_c,
+            })
+
+    df_criterion_deviations = pd.DataFrame(crit_dev_rows)
+    sole_by_expert = df_criterion_deviations.groupby('Expert ID').agg(
+        sole_total=('Sole dissent count', 'sum'),
+        criteria_with_sole=('Sole dissent count', lambda s: int((s > 0).sum())),
+    )
+
+    expert_rows = []
+    for expert_id, grp in df_work.groupby('expert id'):
+        eid = int(expert_id)
+        d_t2g = grp['Peer_diff_t2g'].dropna().to_numpy(dtype=float)
+        d_full = grp['Peer_diff_full'].dropna().to_numpy(dtype=float)
+        if len(grp) >= 3 and grp['Expert_Task2_Global_Total'].nunique() > 1 and grp['Peer_mean_t2g'].nunique() > 1:
+            peer_rho = float(stats.spearmanr(grp['Expert_Task2_Global_Total'], grp['Peer_mean_t2g']).statistic)
+        else:
+            peer_rho = np.nan
+
+        sub_no_e = df_work[df_work['expert id'].ne(eid)]
+        alpha_no_t2g = krippendorff_alpha_ordinal(
+            sub_no_e.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Task2_Global_Percent').to_numpy(dtype=float)
+        )
+        alpha_no_full = krippendorff_alpha_ordinal(
+            sub_no_e.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Full_Exam_Percent').to_numpy(dtype=float)
+        )
+        expert_rows.append({
+            'Expert ID': eid,
+            'N recordings': int(len(grp)),
+            'Bias T2+G (/14)': float(np.mean(d_t2g)),
+            'MAD T2+G (/14)': float(np.mean(np.abs(d_t2g))),
+            'RMSE T2+G (/14)': float(np.sqrt(np.mean(d_t2g ** 2))),
+            'Bias Full (/23)': float(np.mean(d_full)),
+            'MAD Full (/23)': float(np.mean(np.abs(d_full))),
+            'Peer Spearman r (T2+G)': peer_rho,
+            'Delta alpha_ord T2+G': float(alpha_no_t2g - base_alpha_t2g),
+            'Delta alpha_ord Full': float(alpha_no_full - base_alpha_full),
+            'Sole-dissenter total': int(sole_by_expert.loc[eid, 'sole_total']),
+            'Sole-dissent / rec': float(sole_by_expert.loc[eid, 'sole_total'] / len(grp)),
+            'Criteria w/ sole dissent': int(sole_by_expert.loc[eid, 'criteria_with_sole']),
+        })
+
+    df_outlier_summary = pd.DataFrame(expert_rows)
+    df_outlier_summary['Mod Z (MAD T2+G)'] = _robust_modified_z(df_outlier_summary['MAD T2+G (/14)'])
+    df_outlier_summary['Mod Z (|Bias| Full)'] = _robust_modified_z(df_outlier_summary['Bias Full (/23)'].abs())
+    df_outlier_summary['Mod Z (Sole-dissent/rec)'] = _robust_modified_z(df_outlier_summary['Sole-dissent / rec'])
+    df_outlier_summary['Outlier flag'] = (
+        df_outlier_summary['Mod Z (MAD T2+G)'].gt(mad_z_threshold)
+        | df_outlier_summary['Mod Z (|Bias| Full)'].gt(mad_z_threshold)
+        | df_outlier_summary['Mod Z (Sole-dissent/rec)'].gt(3.5)
+    )
+    df_outlier_summary = df_outlier_summary.sort_values(
+        ['Outlier flag', 'MAD T2+G (/14)'], ascending=[False, False]
+    ).reset_index(drop=True)
+
+    flagged_experts = [int(x) for x in df_outlier_summary.loc[df_outlier_summary['Outlier flag'], 'Expert ID']]
+
+    print(
+        f'Expert Outlier Detection ({len(df_outlier_summary)} experts, {len(df_work)} ratings; '
+        f'baseline ordinal alpha T2+G={base_alpha_t2g:.3f}, Full={base_alpha_full:.3f}):'
+    )
+    print(df_outlier_summary.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    if flagged_experts:
+        print(f'\nFlagged outlier expert(s): {flagged_experts}')
+        for eid in flagged_experts:
+            sub_c = df_criterion_deviations[
+                df_criterion_deviations['Expert ID'].eq(eid)
+            ].sort_values(['Sole dissent count', 'Disagree rate (%)'], ascending=False)
+            print(f'\nPer-criterion deviation breakdown for flagged Expert {eid}:')
+            print(sub_c[[
+                'Criterion', 'N rated', 'Mean peer diff', 'Disagree rate (%)',
+                'Sole dissent count', 'Delta alpha_ord'
+            ]].to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    else:
+        print('\nNo experts exceeded the outlier detection thresholds.')
+
+    secondary = df_outlier_summary[
+        (~df_outlier_summary['Outlier flag'])
+        & (
+            df_outlier_summary['Peer Spearman r (T2+G)'].lt(0)
+            | df_outlier_summary['Delta alpha_ord T2+G'].ge(0.08)
+        )
+    ]
+    if not secondary.empty:
+        sec_ids = [int(x) for x in secondary['Expert ID']]
+        print('\nSecondary Diagnostic Note (non-flagged experts with negative peer correlation or large alpha gain):')
+        for _, srow in secondary.iterrows():
+            print(
+                f"  - Expert {int(srow['Expert ID'])} (n={int(srow['N recordings'])}): "
+                f"lenient/positive bias T2+G={srow['Bias T2+G (/14)']:+.2f}/14, Full={srow['Bias Full (/23)']:+.2f}/23, "
+                f"Peer Spearman r={srow['Peer Spearman r (T2+G)']:.3f}, "
+                f"Delta alpha_ord T2+G={srow['Delta alpha_ord T2+G']:+.3f} "
+                f"(only {int(srow['Sole-dissenter total'])} sole dissent)."
+            )
+        both_excl = sorted(set(flagged_experts) | set(sec_ids))
+        sub_both = df_work[~df_work['expert id'].isin(both_excl)]
+        a_both_t2g = krippendorff_alpha_ordinal(
+            sub_both.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Task2_Global_Percent').to_numpy(dtype=float)
+        )
+        a_both_full = krippendorff_alpha_ordinal(
+            sub_both.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Full_Exam_Percent').to_numpy(dtype=float)
+        )
+        print(
+            f"  - Sensitivity check excluding both {both_excl}: "
+            f"alpha_ord T2+G={a_both_t2g:.3f} (vs. {base_alpha_t2g:.3f}), "
+            f"Full={a_both_full:.3f} (vs. {base_alpha_full:.3f})."
+        )
+
+    def _lmm_subset_row(sub_df, excl_label):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            comp_t2g = _fit_lmm_variance_components(
+                sub_df[['Recording', 'expert id', 'Expert_Task2_Global_Percent']].rename(
+                    columns={'Recording': 'recording_id', 'expert id': 'rater_id', 'Expert_Task2_Global_Percent': 'score'}
+                ),
+                f'Experts ({excl_label})',
+            )
+            comp_full = _fit_lmm_variance_components(
+                sub_df[['Recording', 'expert id', 'Expert_Full_Exam_Percent']].rename(
+                    columns={'Recording': 'recording_id', 'expert id': 'rater_id', 'Expert_Full_Exam_Percent': 'score'}
+                ),
+                f'Experts Full ({excl_label})',
+            )
+        sp, ra, er = comp_t2g['sigma2_speaker'], comp_t2g['sigma2_rater'], comp_t2g['sigma2_error']
+        sp_f, ra_f, er_f = comp_full['sigma2_speaker'], comp_full['sigma2_rater'], comp_full['sigma2_error']
+        mat_s = sub_df.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Task2_Global_Percent').to_numpy(dtype=float)
+        return {
+            'Excluded': excl_label,
+            'N ratings': int(len(sub_df)),
+            'min_k': int(sub_df.groupby('Recording_Key')['expert id'].nunique().min()),
+            'sigma2_speaker': sp,
+            'sigma2_rater': ra,
+            'sigma2_error': er,
+            'ICC(2,1)': sp / (sp + ra + er),
+            'ICC(2,3)': sp / (sp + (ra + er) / 3.0),
+            'ICC(2,4)': sp / (sp + (ra + er) / 4.0),
+            'Full ICC(2,1)': sp_f / (sp_f + ra_f + er_f),
+            'alpha_ord T2+G': krippendorff_alpha_ordinal(mat_s),
+        }
+
+    base_lmm = _lmm_subset_row(df_work, f"None (all {df_work['expert id'].nunique()})")
+    loo_rows = [base_lmm] + [
+        _lmm_subset_row(df_work[df_work['expert id'].ne(eid)], f'Excl. Expert {int(eid)}')
+        for eid in sorted(df_work['expert id'].unique())
+    ]
+    df_lmm_loo = pd.DataFrame(loo_rows)
+    df_lmm_loo['Delta ICC(2,1)'] = df_lmm_loo['ICC(2,1)'] - base_lmm['ICC(2,1)']
+    df_lmm_loo['Delta Full ICC(2,1)'] = df_lmm_loo['Full ICC(2,1)'] - base_lmm['Full ICC(2,1)']
+    df_lmm_loo = df_lmm_loo.sort_values('ICC(2,1)', ascending=False).reset_index(drop=True)
+    print('\nLeave-One-Expert-Out REML LMM ICC(2,k) Sensitivity (Task 2 + Global % and Full Exam %):')
+    print(df_lmm_loo[[
+        'Excluded', 'N ratings', 'min_k', 'sigma2_speaker', 'sigma2_rater', 'sigma2_error',
+        'ICC(2,1)', 'ICC(2,3)', 'ICC(2,4)', 'Delta ICC(2,1)', 'Full ICC(2,1)', 'Delta Full ICC(2,1)',
+    ]].to_string(index=False, float_format=lambda x: f'{x:.4f}'))
+
+    df_lmm_loo_after = None
+    if flagged_experts:
+        df_after = df_work[~df_work['expert id'].isin(flagged_experts)]
+        base_after = _lmm_subset_row(df_after, f'Excl. {flagged_experts}')
+        after_rows = [base_after] + [
+            _lmm_subset_row(
+                df_after[df_after['expert id'].ne(eid)],
+                f'Excl. {sorted(flagged_experts + [int(eid)])}',
+            )
+            for eid in sorted(df_after['expert id'].unique())
+        ]
+        df_lmm_loo_after = pd.DataFrame(after_rows)
+        df_lmm_loo_after['Delta ICC(2,1)'] = df_lmm_loo_after['ICC(2,1)'] - base_after['ICC(2,1)']
+        df_lmm_loo_after = df_lmm_loo_after.sort_values('ICC(2,1)', ascending=False).reset_index(drop=True)
+        print(f'\nLeave-One-More-Out REML LMM ICC(2,k) Sensitivity after removing {flagged_experts} (Task 2 + Global %):')
+        print(df_lmm_loo_after[[
+            'Excluded', 'N ratings', 'min_k', 'sigma2_speaker', 'sigma2_rater', 'sigma2_error',
+            'ICC(2,1)', 'ICC(2,3)', 'ICC(2,4)', 'Delta ICC(2,1)', 'alpha_ord T2+G',
+        ]].to_string(index=False, float_format=lambda x: f'{x:.4f}'))
+
+    df_outlier_summary.attrs['lmm_loo'] = df_lmm_loo
+    df_outlier_summary.attrs['lmm_loo_after_flagged'] = df_lmm_loo_after
+
+    # 2-panel diagnostic figure
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6.2), gridspec_kw={'width_ratios': [1.0, 1.35]})
+    plot_df = df_outlier_summary.sort_values('MAD T2+G (/14)', ascending=True).reset_index(drop=True)
+    y_pos = np.arange(len(plot_df))
+    bar_colors = ['#D55E00' if flag else '#4C72B0' for flag in plot_df['Outlier flag']]
+    ax1.barh(y_pos, plot_df['MAD T2+G (/14)'], color=bar_colors, alpha=0.88)
+    for idx, row in plot_df.iterrows():
+        ax1.text(
+            row['MAD T2+G (/14)'] + 0.04, idx,
+            f"Bias={row['Bias T2+G (/14)']:+.2f}, Δα={row['Delta alpha_ord T2+G']:+.3f} (n={int(row['N recordings'])})",
+            va='center', ha='left', fontsize=8.0
+        )
+    ax1.set_yticks(y_pos, [f"Expert {int(eid)}" for eid in plot_df['Expert ID']])
+    ax1.set_xlim(0, max(plot_df['MAD T2+G (/14)'].max() * 1.95, 2.0))
+    ax1.set_xlabel('Mean absolute deviation from same-recording peers (Task 2 + Global / 14)')
+    ax1.set_title('Expert rater deviation & leave-one-out alpha impact')
+
+    ordered_eids = plot_df['Expert ID'].iloc[::-1].tolist()
+    heat_norm = (
+        df_criterion_deviations
+        .pivot(index='Expert ID', columns='Criterion', values='Norm peer diff (/max)')
+        .reindex(index=ordered_eids, columns=EXPERT_CRITERIA)
+        .to_numpy(dtype=float)
+    )
+    heat_sole = (
+        df_criterion_deviations
+        .pivot(index='Expert ID', columns='Criterion', values='Sole dissent count')
+        .reindex(index=ordered_eids, columns=EXPERT_CRITERIA)
+        .to_numpy(dtype=float)
+    )
+    cmap = plt.get_cmap('RdBu_r').copy()
+    im = ax2.imshow(heat_norm, vmin=-0.6, vmax=0.6, cmap=cmap, aspect='auto')
+    ax2.set_yticks(range(len(ordered_eids)), [f'Expert {int(e)}' for e in ordered_eids], fontsize=8.5)
+    ax2.set_xticks(range(len(EXPERT_CRITERIA)), EXPERT_CRITERIA, rotation=45, ha='right', fontsize=8)
+    for r_idx in range(len(ordered_eids)):
+        for c_idx in range(len(EXPERT_CRITERIA)):
+            sole = heat_sole[r_idx, c_idx]
+            if np.isfinite(sole) and sole > 0:
+                val = heat_norm[r_idx, c_idx]
+                txt_col = 'white' if abs(val) > 0.35 else 'black'
+                ax2.text(c_idx, r_idx, f'{int(sole)}', ha='center', va='center', fontsize=8, fontweight='bold', color=txt_col)
+    fig.colorbar(im, ax=ax2, label='Mean signed peer diff (/ criterion max)')
+    ax2.set_title('Criterion-level signed peer deviation (numbers = sole-dissenter counts)')
+
+    fig.suptitle('Expert Panel Outlier Detection (Leave-One-Out Peer Comparison)', y=1.01)
+    fig.tight_layout()
+    _save_figure(fig, output_dir / 'fig_expert_outlier_detection.pdf', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_outlier_summary, df_criterion_deviations, flagged_experts
+
+
+DEFAULT_EXTENDED_CONNECTORS = {
+    'a', 'ale', 'protože', 'jako', 'pak', 'například',
+    'nebo', 'i', 'ani', 'když', 'že', 'aby', 'kdyby', 'potom', 'tak', 'takže',
+    'proto', 'taky', 'také', 'třeba', 'navíc', 'přesto', 'jinak', 'tedy',
+    'totiž', 'vlastně', 'hlavně', 'nejdřív', 'nakonec', 'přitom', 'ovšem',
+    'sice', 'dokonce', 'zároveň', 'však', 'jenže', 'než', 'zatímco',
+    'jestli', 'pokud', 'avšak', 'nicméně', 'tudíž', 'dále', 'mezitím',
+}
+RUBRIC_CORE_CONNECTORS = {'a', 'ale', 'protože', 'jako', 'pak', 'například'}
+
+
+def cohesion_connector_analysis(
+    df_expert_ratings, df_student_ratings=None, label_map=None,
+    transcript_dir=None, custom_connectors=None, output_dir=Path('outputs')
+):
+    """Quantify candidate connector frequencies in UDPipe-parsed A2 transcripts vs. expert Cohesion ratings."""
+    import xml.etree.ElementTree as ET
+
+    candidate_dirs = [Path(transcript_dir)] if transcript_dir else [
+        Path('/lnet/work/projects/evaldio/tmp/data_preparation/70.releasing/pool/release_A2_202410'),
+    ]
+    resolved_dir = next((p for p in candidate_dirs if p.exists()), None)
+    if resolved_dir is None:
+        print('Transcript directory for cohesion connector analysis was not found; skipping.')
+        return None, None
+
+    extra_connectors = set()
+    if custom_connectors is not None:
+        if isinstance(custom_connectors, (str, Path)) and Path(custom_connectors).exists():
+            extra_connectors = {
+                line.strip().lower()
+                for line in Path(custom_connectors).read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.strip().startswith('#')
+            }
+        elif not isinstance(custom_connectors, (str, Path)):
+            extra_connectors = {str(item).strip().lower() for item in custom_connectors if str(item).strip()}
+    extended_lemmas = DEFAULT_EXTENDED_CONNECTORS | extra_connectors
+
+    parsed_files = sorted(resolved_dir.glob('*.xml.parsed'))
+    if not parsed_files:
+        print(f'No *.xml.parsed files found in {resolved_dir}; skipping cohesion analysis.')
+        return None, None
+
+    file_records = []
+    for fpath in parsed_files:
+        rec_key = recording_key(fpath.name)
+        if not rec_key:
+            continue
+        m = re.match(r'^([A-Za-z0-9_]+)-([A-Z]{2})-from_.*-(exer\d+)\.xml\.parsed$', fpath.name)
+        annotator = m.group(2) if m else 'UNK'
+        exercise = m.group(3) if m else 'exer'
+        tree = ET.parse(fpath)
+        root = tree.getroot()
+
+        cand_words = 0
+        core_cnt = 0
+        ud_conj_cnt = 0
+        ext_cnt = 0
+        ext_lemmas_found = []
+        for u in root.findall('.//u'):
+            if not u.attrib.get('who', '').startswith('CAND'):
+                continue
+            for tok in u.findall('.//tok'):
+                upos = tok.attrib.get('upos', '')
+                lemma = (tok.attrib.get('lemma') or tok.text or '').strip().lower()
+                surface = (tok.text or '').strip()
+                if upos == 'PUNCT' or not surface or not any(ch.isalpha() for ch in surface):
+                    continue
+                cand_words += 1
+                is_core = lemma in RUBRIC_CORE_CONNECTORS
+                is_ud = upos in {'CCONJ', 'SCONJ'}
+                is_ext = is_ud or (lemma in extended_lemmas)
+                if is_core:
+                    core_cnt += 1
+                if is_ud:
+                    ud_conj_cnt += 1
+                if is_ext:
+                    ext_cnt += 1
+                    ext_lemmas_found.append(lemma)
+
+        file_records.append({
+            'Recording_Key': rec_key,
+            'Annotator': annotator,
+            'Exercise': exercise,
+            'Cand_words': cand_words,
+            'Core_cnt': core_cnt,
+            'UD_conj_cnt': ud_conj_cnt,
+            'Ext_cnt': ext_cnt,
+            'Ext_lemmas': ext_lemmas_found,
+        })
+
+    df_files_all = pd.DataFrame(file_records)
+    if df_files_all.empty:
+        print('No candidate utterances parsed from transcript files.')
+        return None, None
+    study_keys = set(df_expert_ratings['Recording_Key'].dropna())
+    df_files = df_files_all[df_files_all['Recording_Key'].isin(study_keys)].copy()
+    if df_files.empty:
+        print('No parsed transcripts matched the 18 study recordings.')
+        return None, None
+
+    # First aggregate exer2 + exer3 per (Recording_Key, Annotator), then average across annotators
+    def _summarize_scope(sub_df, prefix):
+        ann_grp = sub_df.groupby(['Recording_Key', 'Annotator'], as_index=False).agg({
+            'Cand_words': 'sum',
+            'Core_cnt': 'sum',
+            'UD_conj_cnt': 'sum',
+            'Ext_cnt': 'sum',
+            'Ext_lemmas': lambda lists: [x for lst in lists for x in lst],
+        })
+        ann_grp['Core_per_100w'] = 100.0 * ann_grp['Core_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
+        ann_grp['UD_per_100w'] = 100.0 * ann_grp['UD_conj_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
+        ann_grp['Ext_per_100w'] = 100.0 * ann_grp['Ext_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
+        ann_grp['Ext_unique'] = ann_grp['Ext_lemmas'].map(lambda lst: len(set(lst)))
+
+        rec_rows = []
+        for rec_key, grp in ann_grp.groupby('Recording_Key'):
+            from collections import Counter
+            all_lemmas = Counter(x for lst in grp['Ext_lemmas'] for x in lst)
+            top_str = ', '.join(f'{w}({c})' for w, c in all_lemmas.most_common(5))
+            rec_rows.append({
+                'Recording_Key': rec_key,
+                f'{prefix}N annot': int(grp['Annotator'].nunique()),
+                f'{prefix}Cand words': float(grp['Cand_words'].mean()),
+                f'{prefix}Ext cnt': float(grp['Ext_cnt'].mean()),
+                f'{prefix}Ext / 100w': float(grp['Ext_per_100w'].mean()),
+                f'{prefix}Unique types': float(grp['Ext_unique'].mean()),
+                f'{prefix}Core / 100w': float(grp['Core_per_100w'].mean()),
+                f'{prefix}UD conj / 100w': float(grp['UD_per_100w'].mean()),
+                f'{prefix}Top connectors': top_str,
+            })
+        return pd.DataFrame(rec_rows)
+
+    df_comb = _summarize_scope(df_files, '')
+    df_t2 = _summarize_scope(df_files[df_files['Exercise'].eq('exer2')], 'T2 ')
+
+    # Merge expert Global: Cohesion scores
+    cohesion_col = 'Global: Cohesion'
+    exp_all = df_expert_ratings.groupby('Recording_Key')[cohesion_col].mean().rename('Cohesion mean (all)')
+    exp_peers = (
+        df_expert_ratings[df_expert_ratings['expert id'].ne(1)]
+        .groupby('Recording_Key')[cohesion_col]
+        .mean()
+        .rename('Cohesion mean (excl E1)')
+    )
+    e1_cohesion = (
+        df_expert_ratings[df_expert_ratings['expert id'].eq(1)]
+        .set_index('Recording_Key')[cohesion_col]
+        .rename('Expert 1 Cohesion')
+    )
+
+    df_res = (
+        df_comb.merge(df_t2[['Recording_Key', 'T2 Cand words', 'T2 Ext / 100w', 'T2 Unique types']], on='Recording_Key', how='left')
+        .merge(exp_all, on='Recording_Key', how='left')
+        .merge(exp_peers, on='Recording_Key', how='left')
+        .merge(e1_cohesion, on='Recording_Key', how='left')
+    )
+    df_res['Recording'] = df_res['Recording_Key'].map(lambda k: format_recording_label(k, label_map))
+    df_res = df_res.iloc[
+        sorted(range(len(df_res)), key=lambda i: _label_sort_key(df_res.loc[i, 'Recording']))
+    ].reset_index(drop=True)
+
+    display_cols = [
+        'Recording', 'N annot', 'Cand words', 'Ext cnt', 'Ext / 100w', 'Unique types',
+        'Core / 100w', 'UD conj / 100w', 'T2 Ext / 100w',
+        'Cohesion mean (all)', 'Cohesion mean (excl E1)', 'Expert 1 Cohesion', 'Top connectors',
+    ]
+    print(f'Objective Cohesion Analysis on UDPipe-Parsed Candidate Transcripts ({resolved_dir.name}, N = {len(df_res)} recordings):')
+    print('  Column key: T2 = Task 2 (exer2) only (unprefixed = Tasks 2+3 combined); Ext = CCONJ/SCONJ + extended Czech connectors; Core = rubric core (a, ale, protože, jako, pak, například).')
+    print(df_res[display_cols].to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    dist_rows = []
+    for metric_col in ['Cand words', 'Ext cnt', 'Ext / 100w', 'Unique types', 'Core / 100w', 'UD conj / 100w', 'T2 Ext / 100w']:
+        s = df_res[metric_col].dropna()
+        dist_rows.append({
+            'Metric (Tasks 2+3 unless T2)': metric_col,
+            'Mean': float(s.mean()),
+            'SD': float(s.std(ddof=1)),
+            'Min': float(s.min()),
+            'Q25': float(s.quantile(0.25)),
+            'Median': float(s.median()),
+            'Q75': float(s.quantile(0.75)),
+            'Max': float(s.max()),
+            'IQR': float(s.quantile(0.75) - s.quantile(0.25)),
+        })
+    df_cohesion_summary = pd.DataFrame(dist_rows)
+    print('\nConnector Frequency Distribution Across the 18 Study Recordings (continuous spectrum vs. 0/1 binary rubric):')
+    print(df_cohesion_summary.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+    df_all_corpus = _summarize_scope(df_files_all, '')
+    print(
+        f"\nCorpus-wide A2 reference ({resolved_dir.name}, N={len(df_all_corpus)} recordings): "
+        f"Extended connectors / 100w median={df_all_corpus['Ext / 100w'].median():.2f} "
+        f"(IQR={df_all_corpus['Ext / 100w'].quantile(0.75) - df_all_corpus['Ext / 100w'].quantile(0.25):.2f}, "
+        f"range={df_all_corpus['Ext / 100w'].min():.2f}–{df_all_corpus['Ext / 100w'].max():.2f}); "
+        f"Unique types median={df_all_corpus['Unique types'].median():.1f} "
+        f"(range={df_all_corpus['Unique types'].min():.1f}–{df_all_corpus['Unique types'].max():.1f})."
+    )
+
+    if df_res['Expert 1 Cohesion'].notna().any():
+        e1_zero = df_res[df_res['Expert 1 Cohesion'].eq(0)]
+        e1_one = df_res[df_res['Expert 1 Cohesion'].eq(1)]
+        if len(e1_zero) > 0 and len(e1_one) > 0:
+            u_dens, p_dens = stats.mannwhitneyu(e1_zero['Ext / 100w'], e1_one['Ext / 100w'], alternative='two-sided')
+            u_uniq, p_uniq = stats.mannwhitneyu(e1_zero['Unique types'], e1_one['Unique types'], alternative='two-sided')
+            rho_dens = float(stats.spearmanr(df_res['Ext / 100w'], df_res['Cohesion mean (all)']).statistic)
+            rho_uniq = float(stats.spearmanr(df_res['Unique types'], df_res['Cohesion mean (all)']).statistic)
+            print(
+                f"\nComparison by Expert 1 Cohesion score (0 on n={len(e1_zero)} recs vs. 1 on n={len(e1_one)} recs):\n"
+                f"  - Extended connectors / 100 words: median {e1_zero['Ext / 100w'].median():.2f} (E1=0) vs. "
+                f"{e1_one['Ext / 100w'].median():.2f} (E1=1), Mann-Whitney U={u_dens:.1f}, p={p_dens:.3f}; "
+                f"Spearman rho vs. all-expert Cohesion mean = {rho_dens:.3f}\n"
+                f"  - Unique connector types: median {e1_zero['Unique types'].median():.1f} (E1=0) vs. "
+                f"{e1_one['Unique types'].median():.1f} (E1=1), Mann-Whitney U={u_uniq:.1f}, p={p_uniq:.3f}; "
+                f"Spearman rho vs. all-expert Cohesion mean = {rho_uniq:.3f}"
+            )
+
+    # Correlations between objective cohesion metrics and overall/criterion scores (experts N=18, students N=8)
+    coh_corr_cols = ['Ext / 100w', 'Unique types', 'T2 Ext / 100w', 'T2 Unique types', 'Core / 100w', 'UD conj / 100w', 'Cand words']
+
+    def _compute_corr_table(merged_df, target_cols):
+        corr_rows = []
+        for cc in coh_corr_cols:
+            for tc in target_cols:
+                if tc not in merged_df.columns:
+                    continue
+                valid = merged_df[[cc, tc]].dropna()
+                if len(valid) < 3 or valid[cc].nunique() < 2 or valid[tc].nunique() < 2:
+                    continue
+                pr = stats.pearsonr(valid[cc], valid[tc])
+                sr = stats.spearmanr(valid[cc], valid[tc])
+                kt = stats.kendalltau(valid[cc], valid[tc], variant='b')
+                corr_rows.append({
+                    'Cohesion metric': cc,
+                    'Target score': tc,
+                    'Pearson r': float(pr.statistic),
+                    'p(r)': float(pr.pvalue),
+                    'Spearman rho': float(sr.statistic),
+                    'p(rho)': float(sr.pvalue),
+                    'Kendall tau-b': float(kt.statistic),
+                })
+        return pd.DataFrame(corr_rows)
+
+    exp_overall_targets = ['Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent']
+    exp_crit_targets = [
+        'Global: Pronunciation', 'Global: Lexical range',
+        'Global: Descriptive phrases', 'Global: Syntax', 'Global: Cohesion',
+    ]
+    exp_means_corr = df_expert_ratings.groupby('Recording_Key')[exp_overall_targets + exp_crit_targets].mean()
+    df_joined = df_res.set_index('Recording_Key').join(exp_means_corr)
+
+    df_exp_score_corrs = _compute_corr_table(df_joined, exp_overall_targets)
+    df_exp_crit_corrs = _compute_corr_table(df_joined, exp_crit_targets)
+    print(f'\nObjective Cohesion vs. Expert Overall Scores (N = {len(df_joined)} recordings):')
+    print(df_exp_score_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    print(f'\nObjective Cohesion vs. Key Expert Criteria (N = {len(df_joined)} recordings):')
+    print(df_exp_crit_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    df_stu_score_corrs = None
+    if df_student_ratings is not None:
+        stu_tmp = df_student_ratings.copy()
+        stu_tmp['Recording_Key'] = stu_tmp['Recording'].map(recording_key)
+        stu_means_corr = stu_tmp.groupby('Recording_Key')[DOMAINS].mean()
+        df_stu_joined = df_res.set_index('Recording_Key').join(stu_means_corr).dropna(subset=['Overall_Proficiency'])
+        df_stu_score_corrs = _compute_corr_table(
+            df_stu_joined, ['Overall_Proficiency', 'Comprehensibility', 'Foreign_Accent']
+        )
+        print(f'\nObjective Cohesion vs. Student Scores (N = {len(df_stu_joined)} shared recordings):')
+        print(df_stu_score_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    df_res.attrs['expert_score_corrs'] = df_exp_score_corrs
+    df_res.attrs['expert_criterion_corrs'] = df_exp_crit_corrs
+    df_res.attrs['student_score_corrs'] = df_stu_score_corrs
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6.2), gridspec_kw={'width_ratios': [1.35, 1.0]})
+    plot_c = df_res.sort_values('Ext / 100w', ascending=True).reset_index(drop=True)
+    y_c = np.arange(len(plot_c))
+    bar_cols = [
+        '#D55E00' if val == 0 else '#009E73' if val == 1 else '#4C72B0'
+        for val in plot_c['Expert 1 Cohesion']
+    ]
+    ax1.barh(y_c, plot_c['Ext / 100w'], color=bar_cols, alpha=0.88)
+    for idx, row in plot_c.iterrows():
+        ax1.text(
+            row['Ext / 100w'] + 0.2, idx,
+            f"{row['Ext / 100w']:.1f}/100w ({row['Unique types']:.1f} types, {row['Cand words']:.0f}w)",
+            va='center', ha='left', fontsize=8.0
+        )
+    ax1.set_yticks(y_c, plot_c['Recording'])
+    ax1.set_xlim(0, plot_c['Ext / 100w'].max() * 1.48)
+    ax1.set_xlabel('Extended Czech connectors per 100 candidate words (Tasks 2 + 3)')
+    ax1.set_title('Connector density across R1–R18 vs. Expert 1 Cohesion rating')
+    from matplotlib.patches import Patch
+    if plot_c['Expert 1 Cohesion'].notna().any():
+        ax1.legend(handles=[
+            Patch(color='#009E73', label='Expert 1 = 1 (peers = 1.0)'),
+            Patch(color='#D55E00', label='Expert 1 = 0 (peers = 1.0)'),
+        ], loc='lower right', fontsize=8.5)
+
+    if df_res['Expert 1 Cohesion'].notna().any() and (df_res['Expert 1 Cohesion'] == 0).any() and (df_res['Expert 1 Cohesion'] == 1).any():
+        g0 = df_res[df_res['Expert 1 Cohesion'].eq(0)]['Ext / 100w'].to_numpy()
+        g1 = df_res[df_res['Expert 1 Cohesion'].eq(1)]['Ext / 100w'].to_numpy()
+        bp = ax2.boxplot([g0, g1], tick_labels=['Expert 1 = 0\n(peers = 1.0)', 'Expert 1 = 1\n(peers = 1.0)'],
+                         patch_artist=True, widths=0.45, showfliers=False)
+        for patch, c in zip(bp['boxes'], ['#D55E00', '#009E73']):
+            patch.set_facecolor(c)
+            patch.set_alpha(0.35)
+        rng = np.random.default_rng(42)
+        for pos, vals, c in [(1, g0, '#D55E00'), (2, g1, '#009E73')]:
+            ax2.scatter(pos + rng.uniform(-0.08, 0.08, len(vals)), vals, color=c, s=45, zorder=3)
+        ax2.set_ylabel('Extended connectors per 100 candidate words')
+        ax2.set_title('Connector density by Expert 1 binary Cohesion score')
+    else:
+        ax2.scatter(df_res['Unique types'], df_res['Ext / 100w'], color='#0072B2', s=55)
+        for _, row in df_res.iterrows():
+            ax2.annotate(row['Recording'], (row['Unique types'], row['Ext / 100w']), xytext=(4, 3), textcoords='offset points', fontsize=8)
+        ax2.set_xlabel('Unique connector lemmas used')
+        ax2.set_ylabel('Extended connectors per 100 candidate words')
+        ax2.set_title('Connector diversity vs. density across R1–R18')
+
+    fig.suptitle('Transcript-Based Cohesion Analysis (UDPipe-Parsed Candidate Speech, Tasks 2 + 3)', y=1.01)
+    fig.tight_layout()
+    _save_figure(fig, output_dir / 'fig_cohesion_connector_analysis.pdf', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_res, df_cohesion_summary
+
+
+def compare_panel_variants(
+    df_student_ratings, df_expert_all, df_expert_clean,
+    label_map=None, n_sims=2000, seed=43
+):
+    """Compare key reliability, LMM, parallel-panel, and student-expert metrics before vs. after outlier removal."""
+    import tempfile
+    from contextlib import redirect_stdout
+    import io
+
+    def _compute_metrics(df_exp):
+        df_m, adult_m = merge_ratings(df_student_ratings, df_exp)
+        min_k = int(df_exp.groupby('Recording').size().min())
+        k_sizes = list(range(1, min(5, min_k) + 1))
+
+        with tempfile.TemporaryDirectory() as tmpdir, redirect_stdout(io.StringIO()):
+            pp_res = parallel_panel_reliability_analysis(
+                df_student_ratings, df_exp, output_dir=Path(tmpdir),
+                student_panel_sizes=list(range(1, 91)),
+                expert_panel_sizes=k_sizes,
+                n_sims=n_sims, seed=seed,
+            )
+
+        # Expert Krippendorff alpha
+        mat_t2g = df_exp.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Task2_Global_Percent').to_numpy(dtype=float)
+        mat_full = df_exp.pivot_table(index='Recording_Key', columns='expert id', values='Expert_Full_Exam_Percent').to_numpy(dtype=float)
+        alpha_ord_t2g = krippendorff_alpha_ordinal(mat_t2g)
+        alpha_int_t2g = _safe_interval_alpha(mat_t2g)
+        alpha_ord_full = krippendorff_alpha_ordinal(mat_full)
+
+        # LMM ICC
+        exp_lmm_df = df_exp[['Recording', 'expert id', 'Expert_Task2_Global_Percent']].rename(
+            columns={'Recording': 'recording_id', 'expert id': 'rater_id', 'Expert_Task2_Global_Percent': 'score'}
+        )
+        comp = _fit_lmm_variance_components(exp_lmm_df, 'Experts')
+        s_sp, s_ra, s_er = comp['sigma2_speaker'], comp['sigma2_rater'], comp['sigma2_error']
+        icc21 = s_sp / (s_sp + s_ra + s_er)
+        icc23 = s_sp / (s_sp + (s_ra + s_er) / 3.0)
+        icc24 = s_sp / (s_sp + (s_ra + s_er) / 4.0)
+
+        # 3-expert parallel-panel & matched student m
+        n_exp_rec = df_exp['Recording_Key'].nunique()
+        exp_all_name = f'Experts ({n_exp_rec} recordings)'
+        stu_keys = set(df_student_ratings['Recording'].map(recording_key))
+        n_shared = len(stu_keys & set(df_exp['Recording_Key']))
+        exp_sh_name = f'Experts ({n_shared} shared recordings)'
+
+        def _match_m(corr_name, grp_name):
+            sub_e = pp_res[pp_res['Correlation'].eq(corr_name) & pp_res['Rater Group'].eq(grp_name) & pp_res['Panel Size'].eq(3)]
+            target = float(sub_e['Median Reliability'].iloc[0])
+            sub_s = pp_res[pp_res['Correlation'].eq(corr_name) & pp_res['Rater Group'].eq('Students')].sort_values('Panel Size')
+            matched = sub_s[sub_s['Median Reliability'].ge(target)]
+            m_val = int(matched['Panel Size'].iloc[0]) if not matched.empty else np.nan
+            return target, m_val
+
+        r3_all_p, m_all_p = _match_m('Pearson', exp_all_name)
+        r3_all_s, m_all_s = _match_m('Spearman', exp_all_name)
+        r3_sh_p, m_sh_p = _match_m('Pearson', exp_sh_name)
+        r3_sh_s, m_sh_s = _match_m('Spearman', exp_sh_name)
+
+        # Cohesion & Pronunciation agreement
+        mat_coh = df_exp.pivot_table(index='Recording_Key', columns='expert id', values='Global: Cohesion').to_numpy(dtype=float)
+        mat_pron = df_exp.pivot_table(index='Recording_Key', columns='expert id', values='Global: Pronunciation').to_numpy(dtype=float)
+
+        # Student-expert alignment & equating (Task 2 + Global)
+        rec_stu = df_m.groupby('Recording')[['Overall_Proficiency', 'Adult_Score']].mean().dropna()
+        stu_r = float(stats.pearsonr(rec_stu['Overall_Proficiency'], rec_stu['Adult_Score']).statistic)
+        stu_rho = float(stats.spearmanr(rec_stu['Overall_Proficiency'], rec_stu['Adult_Score']).statistic)
+        stu_tau = float(stats.kendalltau(rec_stu['Overall_Proficiency'], rec_stu['Adult_Score'], variant='b').statistic)
+        mapped = 100.0 * (rec_stu['Overall_Proficiency'] - 1.0) / 9.0
+        bias = float((rec_stu['Adult_Score'] - mapped).mean())
+
+        return {
+            'Experts (N)': float(df_exp['expert id'].nunique()),
+            'Expert ratings (N)': float(len(df_exp)),
+            'Expert T2+G ordinal alpha': alpha_ord_t2g,
+            'Expert T2+G interval alpha': alpha_int_t2g,
+            'Expert Full Exam ordinal alpha': alpha_ord_full,
+            'Expert LMM ICC(2,1)': icc21,
+            'Expert LMM ICC(2,3)': icc23,
+            'Expert LMM ICC(2,4)': icc24,
+            '3-expert Pearson (18 recs)': r3_all_p,
+            'Matched students m (Pearson, 18 recs)': float(m_all_p),
+            '3-expert Spearman (18 recs)': r3_all_s,
+            'Matched students m (Spearman, 18 recs)': float(m_all_s),
+            '3-expert Pearson (8 shared)': r3_sh_p,
+            'Matched students m (Pearson, 8 shared)': float(m_sh_p),
+            '3-expert Spearman (8 shared)': r3_sh_s,
+            'Matched students m (Spearman, 8 shared)': float(m_sh_s),
+            'Global: Cohesion exact agreement': pairwise_exact_agreement(mat_coh),
+            'Global: Cohesion ordinal alpha': krippendorff_alpha_ordinal(mat_coh),
+            'Global: Pronunciation exact agreement': pairwise_exact_agreement(mat_pron),
+            'Global: Pronunciation ordinal alpha': krippendorff_alpha_ordinal(mat_pron),
+            'Student-Expert T2+G Pearson r (N=8)': stu_r,
+            'Student-Expert T2+G Spearman rho (N=8)': stu_rho,
+            'Student-Expert T2+G Kendall tau-b (N=8)': stu_tau,
+            'Bland-Altman mean bias (pp)': bias,
+        }
+
+    m_all = _compute_metrics(df_expert_all)
+    m_clean = _compute_metrics(df_expert_clean)
+    rows = []
+    for metric in m_all:
+        v_all = m_all[metric]
+        v_clean = m_clean[metric]
+        delta = v_clean - v_all if (np.isfinite(v_all) and np.isfinite(v_clean)) else np.nan
+        rows.append({
+            'Metric': metric,
+            'All experts': v_all,
+            'Outlier-filtered': v_clean,
+            'Delta (filtered - all)': delta,
+        })
+    df_comp = pd.DataFrame(rows)
+    print('Side-by-Side Comparison: All Experts vs. Outlier-Filtered Expert Panel:')
+    print(df_comp.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    return df_comp
