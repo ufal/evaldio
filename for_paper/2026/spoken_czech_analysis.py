@@ -50,6 +50,7 @@ EXPERT_TASK2_ONLY_CRITERIA = [c for c in EXPERT_CRITERIA if c.startswith('Task2:
 
 
 def _save_figure(fig, pdf_path, **kwargs):
+    kwargs['dpi'] = 300
     fig.savefig(pdf_path, **kwargs)
     fig.savefig(Path(pdf_path).with_suffix('.png'), **kwargs)
 
@@ -1695,7 +1696,8 @@ def lmm_panel_icc_analysis(
 
 def parallel_panel_icc_validation(
         df_student_ratings, df_parallel_panel_reliability,
-        output_dir=Path('outputs'), panel_sizes=None):
+        output_dir=Path('outputs'), panel_sizes=None,
+        df_lmm_variance_components=None):
     if panel_sizes is None:
         panel_sizes = [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
     panel_sizes = list(panel_sizes)
@@ -1764,14 +1766,68 @@ def parallel_panel_icc_validation(
         raise ValueError('Variance-component ICC(2,1) does not match compute_icc')
 
     panel_size_values = np.asarray(panel_sizes, dtype=int)
-    df_validation['ICC_anova'] = sigma2_speaker / (
-        sigma2_speaker + (sigma2_rater + sigma2_error) / panel_size_values
+    df_validation['ICC_anova'] = (
+        panel_size_values * icc21_anova
+        / (1 + (panel_size_values - 1) * icc21_anova)
     )
-    df_validation['Delta'] = (
+    if df_lmm_variance_components is None:
+        student_ratings = df_student_ratings[
+            ['Recording', 'Rater', 'Overall_Proficiency']
+        ].rename(columns={
+            'Recording': 'recording_id',
+            'Rater': 'rater_id',
+            'Overall_Proficiency': 'score',
+        })
+        lmm_components = _fit_lmm_variance_components(student_ratings, 'Students')
+    else:
+        student_components = df_lmm_variance_components.loc[
+            df_lmm_variance_components['Rater Group'].eq('Students')
+        ]
+        if len(student_components) != 1:
+            raise ValueError('Expected exactly one student REML variance-component row')
+        student_components = student_components.iloc[0]
+        lmm_components = {
+            'sigma2_speaker': student_components['sigma^2_speaker'],
+            'sigma2_rater': student_components['sigma^2_rater'],
+            'sigma2_error': student_components['sigma^2_error'],
+        }
+    sigma2_lmm_speaker = float(lmm_components['sigma2_speaker'])
+    sigma2_lmm_rater = float(lmm_components['sigma2_rater'])
+    sigma2_lmm_error = float(lmm_components['sigma2_error'])
+    lmm_variances = np.array([
+        sigma2_lmm_speaker, sigma2_lmm_rater, sigma2_lmm_error
+    ])
+    lmm_denominator = (
+        sigma2_lmm_speaker
+        + (sigma2_lmm_rater + sigma2_lmm_error) / panel_size_values
+    )
+    if (
+        not np.isfinite(lmm_variances).all()
+        or np.any(lmm_variances < 0)
+        or np.any(lmm_denominator <= 0)
+    ):
+        raise ValueError('REML variance components must yield positive ICC denominators')
+    df_validation['ICC_lmm'] = sigma2_lmm_speaker / lmm_denominator
+    df_validation['Delta_emp_ANOVA'] = (
         df_validation['Median Reliability'] - df_validation['ICC_anova']
     )
-    mae = df_validation['Delta'].abs().mean()
-    max_abs_delta = df_validation['Delta'].abs().max()
+    df_validation['Delta_lmm_ANOVA'] = (
+        df_validation['ICC_lmm'] - df_validation['ICC_anova']
+    )
+    summary = pd.DataFrame([
+        {
+            'Comparison': 'Empirical - ANOVA',
+            'MAE': df_validation['Delta_emp_ANOVA'].abs().mean(),
+            'Max |Delta|': df_validation['Delta_emp_ANOVA'].abs().max(),
+        },
+        {
+            'Comparison': 'LMM - ANOVA',
+            'MAE': df_validation['Delta_lmm_ANOVA'].abs().mean(),
+            'Max |Delta|': df_validation['Delta_lmm_ANOVA'].abs().max(),
+        },
+    ])
+    mae_emp, max_delta_emp = summary.iloc[0][['MAE', 'Max |Delta|']]
+    mae_lmm, max_delta_lmm = summary.iloc[1][['MAE', 'Max |Delta|']]
     print('Theoretical ANOVA variance components (single-rater):')
     print(pd.Series({
         'sigma^2_speaker': sigma2_speaker,
@@ -1779,73 +1835,96 @@ def parallel_panel_icc_validation(
         'sigma^2_error': sigma2_error,
         'ICC(2,1)': icc21_anova,
     }).to_string(float_format=lambda value: f'{value:.4f}'))
-    print('\nEmpirical bootstrap vs. theoretical ICC(2,m):')
+    print('\nREML LMM variance components:')
+    print(pd.Series({
+        'sigma^2_speaker': sigma2_lmm_speaker,
+        'sigma^2_rater': sigma2_lmm_rater,
+        'sigma^2_error': sigma2_lmm_error,
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print('\nThree-method ICC comparison by student panel size:')
     print(df_validation[[
-        'ICC_anova', 'Median Reliability', '95% CI lower', '95% CI upper', 'Delta'
+        'ICC_anova', 'ICC_lmm', 'Median Reliability', '95% CI lower',
+        '95% CI upper', 'Delta_emp_ANOVA', 'Delta_lmm_ANOVA',
     ]].rename(columns={
         'ICC_anova': 'ICC_anova(2,m)',
+        'ICC_lmm': 'ICC_lmm(2,m)',
         'Median Reliability': 'ICC_emp(m)',
+        'Delta_emp_ANOVA': 'Delta(emp-ANOVA)',
+        'Delta_lmm_ANOVA': 'Delta(LMM-ANOVA)',
     }).to_string(float_format=lambda value: f'{value:.4f}'))
-    print(
-        f'\nValidation discrepancy: MAE = {mae:.4f}; '
-        f'Max |Delta| = {max_abs_delta:.4f}.'
-    )
+    print('\nResidual-delta summary:')
+    print(summary.to_string(index=False, float_format=lambda value: f'{value:.4f}'))
 
-    fig, ax = plt.subplots(figsize=(9, 5.5))
-    delta_ax = ax.twinx()
+    fig, ax1 = plt.subplots(figsize=(10, 6))
+    ax2 = ax1.twinx()
     empirical = df_validation['Median Reliability'].to_numpy(dtype=float)
     ci_lower = df_validation['95% CI lower'].to_numpy(dtype=float)
     ci_upper = df_validation['95% CI upper'].to_numpy(dtype=float)
-    theoretical = df_validation['ICC_anova'].to_numpy(dtype=float)
-    delta = df_validation['Delta'].to_numpy(dtype=float)
-    ax.plot(
-        panel_size_values, theoretical, color='#D55E00', linewidth=2.2,
-        label='Theoretical ANOVA ICC(2,m)',
+    anova = df_validation['ICC_anova'].to_numpy(dtype=float)
+    lmm = df_validation['ICC_lmm'].to_numpy(dtype=float)
+    delta_emp_anova = df_validation['Delta_emp_ANOVA'].to_numpy(dtype=float)
+    delta_lmm_anova = df_validation['Delta_lmm_ANOVA'].to_numpy(dtype=float)
+    ax1.plot(
+        panel_size_values, anova, color='#D55E00', linewidth=2.2,
+        linestyle='-', label='Theoretical ANOVA ICC(2,m)',
     )
-    ax.plot(
+    ax1.plot(
+        panel_size_values, lmm, color='#009E73', linewidth=2.0,
+        linestyle=':', label='Theoretical LMM ICC(2,m)',
+    )
+    ax1.plot(
         panel_size_values, empirical, color='#0072B2', linewidth=1.8,
         linestyle='--', marker='o', label='Empirical bootstrap median',
     )
-    ax.fill_between(
+    ax1.fill_between(
         panel_size_values, ci_lower, ci_upper, color='#0072B2', alpha=0.16,
         label='Empirical 95% bootstrap CI',
     )
-    ax.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
-    ax.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
-    delta_ax.axhline(0, color='#7F7F7F', linestyle='--', linewidth=1)
-    delta_ax.plot(
-        panel_size_values, delta, color='#CC79A7', linestyle='-.',
-        marker='D', markersize=4, linewidth=1.5, label='Delta (empirical - ANOVA)',
+    ax1.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
+    ax1.axhline(0.90, color='#666666', linestyle=':', linewidth=1, label='ICC = 0.90')
+    ax2.plot(
+        panel_size_values, delta_emp_anova, color='#CC79A7', linestyle='-.',
+        marker='D', markersize=4, linewidth=1.5,
+        label='Delta (empirical - ANOVA)',
     )
-    ax.set_ylabel('Inter-Rater Reliability / ICC')
-    delta_ax.set_ylabel('Delta (ICC_emp - ICC_anova)', color='#9A4C7A')
-    delta_ax.tick_params(axis='y', labelcolor='#9A4C7A')
-    ax.set_xlabel('Student Panel Size (m)')
-    icc_min = min(float(ci_lower.min()), float(theoretical.min()), float(empirical.min()))
-    icc_max = max(float(ci_upper.max()), float(theoretical.max()), float(empirical.max()))
-    icc_padding = max(0.02, (icc_max - icc_min) * 0.08)
-    ax.set_ylim(0.6, min(1, icc_max + icc_padding))
+    ax2.plot(
+        panel_size_values, delta_lmm_anova, color='#E69F00', linestyle=':',
+        linewidth=1.8, label='Delta (LMM - ANOVA)',
+    )
+    ax1.set_ylabel('Inter-Rater Reliability / ICC')
+    ax2.set_ylabel('Delta (Residual Difference)')
+    ax1.set_xlabel('Student Panel Size (m)')
+    ax1.set_ylim(0.60, 1.00)
     x_padding = max(1, (panel_size_values.max() - panel_size_values.min()) * 0.04)
-    ax.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
-    ax.set_xticks(panel_size_values)
-    delta_limit = max(0.005, max_abs_delta * 1.2)
-    delta_ax.set_ylim(-delta_limit, delta_limit)
-    ax.set_title('Empirical and ANOVA parallel-panel ICC validation')
-    handles, labels = ax.get_legend_handles_labels()
-    delta_handles, delta_labels = delta_ax.get_legend_handles_labels()
-    ax.legend(
+    ax1.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
+    ax1.set_xticks(panel_size_values)
+    delta_min = min(0, float(delta_emp_anova.min()), float(delta_lmm_anova.min()))
+    delta_max = max(0, float(delta_emp_anova.max()), float(delta_lmm_anova.max()))
+    delta_padding = max(0.01, (delta_max - delta_min) * 0.08)
+    delta_upper = delta_max + delta_padding
+    delta_lower = min(delta_min - delta_padding, -delta_upper / 3)
+    ax2.set_ylim(delta_lower, delta_upper)
+    ax1.set_title('Empirical, ANOVA, and LMM parallel-panel ICC validation')
+    handles, labels = ax1.get_legend_handles_labels()
+    delta_handles, delta_labels = ax2.get_legend_handles_labels()
+    ax1.legend(
         handles + delta_handles, labels + delta_labels,
         loc='lower right', ncol=2, fontsize=8,
     )
-    ax.text(
-        0.98, 0.15, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
-        transform=ax.transAxes, ha='right', va='bottom',
+    ax1.text(
+        0.09, 0.04,
+        f'Emp vs. ANOVA: MAE = {mae_emp:.4f}, Max |Δ| = {max_delta_emp:.4f}\n'
+        f'LMM vs. ANOVA: MAE = {mae_lmm:.4f}, Max |Δ| = {max_delta_lmm:.4f}',
+        transform=ax1.transAxes, ha='left', va='bottom',
         bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
     )
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    _save_figure(fig, output_dir / 'icc_empirical_anova_validation.pdf', dpi=300, bbox_inches='tight')
+    _save_figure(
+        fig, output_dir / 'icc_empirical_anova_validation.pdf',
+        bbox_inches='tight',
+    )
     plt.close(fig)
     return df_validation
 
