@@ -1063,7 +1063,8 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
 
 def parallel_panel_reliability_analysis(
         df_student_ratings, df_expert_ratings, output_dir=Path('outputs'),
-        student_panel_sizes=None, expert_panel_sizes=None, n_sims=2000, seed=43):
+        student_panel_sizes=None, expert_panel_sizes=None, n_sims=2000, seed=43,
+        n_boot=500):
     student_panel_sizes = student_panel_sizes or list(range(1, 91))
     expert_panel_sizes = expert_panel_sizes or [1, 2, 3, 4, 5]
     rng = np.random.default_rng(seed)
@@ -1213,7 +1214,7 @@ def parallel_panel_reliability_analysis(
             domain: 'score',
         })
         for panel_result in _lmm_panel_reliability(
-                ratings, student_panel_sizes, f'Student {domain}'):
+                ratings, student_panel_sizes, f'Student {domain}', n_boot, rng):
             criterion_rows.append({'Criterion': domain, **panel_result})
     student_criterion_result = pd.DataFrame(criterion_rows)
     print('Student parallel-panel reliability by criterion (LMM ICC(2,p)):')
@@ -1249,7 +1250,7 @@ def parallel_panel_reliability_analysis(
             measure: 'score',
         })
         for panel_result in _lmm_panel_reliability(
-                ratings, expert_panel_sizes, f'Expert {measure}'):
+                ratings, expert_panel_sizes, f'Expert {measure}', n_boot, rng):
             expert_panel_rows.append({'Measure': measure, **panel_result})
     expert_criterion_result = pd.DataFrame(expert_panel_rows)
     expert_criterion_labels = {
@@ -1294,6 +1295,13 @@ def parallel_panel_reliability_analysis(
                 student_result['Panel Size'], student_result['95% CI lower'],
                 student_result['95% CI upper'], color='#0072B2', alpha=0.18,
             )
+        else:
+            ax.fill_between(
+                student_result['Panel Size'],
+                student_result['ICC_LMM 95% CI lower'],
+                student_result['ICC_LMM 95% CI upper'],
+                color='#0072B2', alpha=0.18, label='95% bootstrap CI',
+            )
         ax.plot(
             expert_result['Panel Size'], expert_result[reliability_column],
             color='#D55E00', linewidth=2, linestyle='--', marker='s',
@@ -1303,6 +1311,13 @@ def parallel_panel_reliability_analysis(
             ax.fill_between(
                 expert_result['Panel Size'], expert_result['95% CI lower'],
                 expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
+            )
+        else:
+            ax.fill_between(
+                expert_result['Panel Size'],
+                expert_result['ICC_LMM 95% CI lower'],
+                expert_result['ICC_LMM 95% CI upper'],
+                color='#D55E00', alpha=0.18,
             )
         ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='Acceptable reliability (0.80)')
@@ -1340,13 +1355,18 @@ def parallel_panel_reliability_analysis(
         plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    for domain, color in zip(DOMAINS, COLORS):
+    for domain_index, (domain, color) in enumerate(zip(DOMAINS, COLORS)):
         subset = student_criterion_result[
             student_criterion_result['Criterion'].eq(domain)
         ]
         ax.plot(
             subset['Panel Size'], subset['ICC_LMM'],
             color=color, linewidth=2, label=DOMAIN_LABELS[domain],
+        )
+        ax.fill_between(
+            subset['Panel Size'], subset['ICC_LMM 95% CI lower'],
+            subset['ICC_LMM 95% CI upper'], color=color, alpha=0.16,
+            label='95% bootstrap CI' if domain_index == 0 else None,
         )
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
@@ -1368,6 +1388,7 @@ def parallel_panel_reliability_analysis(
 
     fig, ax = plt.subplots(figsize=(13, 8))
     colors = plt.get_cmap('tab20')(np.linspace(0, 1, len(expert_measure_columns)))
+    ci_label_used = False
     for measure, color in zip(expert_measure_columns, colors):
         subset = expert_criterion_result[
             expert_criterion_result['Measure'].eq(measure)
@@ -1386,6 +1407,13 @@ def parallel_panel_reliability_analysis(
             marker='o' if is_total else None,
             label=expert_criterion_labels[measure],
         )
+        ax.fill_between(
+            subset['Panel Size'], subset['ICC_LMM 95% CI lower'],
+            subset['ICC_LMM 95% CI upper'], color=color,
+            alpha=0.22 if is_total else 0.07,
+            label='95% bootstrap CI' if not ci_label_used else None,
+        )
+        ci_label_used = True
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
     ax.axhline(0.90, color='#7F7F7F', linestyle=':', linewidth=1,
@@ -1517,7 +1545,11 @@ def _fit_lmm_variance_components(ratings, panel_name):
     }
 
 
-def _lmm_panel_reliability(ratings, panel_sizes, panel_name):
+def _lmm_panel_reliability(ratings, panel_sizes, panel_name, n_boot=500, rng=None):
+    if not isinstance(n_boot, (int, np.integer)) or n_boot < 0:
+        raise ValueError('The number of LMM bootstrap samples must be a non-negative integer')
+    if rng is None:
+        rng = np.random.default_rng(43)
     ratings = ratings.copy()
     ratings['score'] = pd.to_numeric(ratings['score'], errors='raise')
     if ratings[['recording_id', 'rater_id', 'score']].isna().any().any():
@@ -1528,7 +1560,12 @@ def _lmm_panel_reliability(ratings, panel_sizes, panel_name):
         raise ValueError(f'{panel_name} ratings need at least two recordings and raters')
     if ratings['score'].nunique() < 2:
         return [
-            {'Panel Size': panel_size, 'ICC_LMM': np.nan}
+            {
+                'Panel Size': panel_size,
+                'ICC_LMM': np.nan,
+                'ICC_LMM 95% CI lower': np.nan,
+                'ICC_LMM 95% CI upper': np.nan,
+            }
             for panel_size in panel_sizes
         ]
 
@@ -1536,12 +1573,50 @@ def _lmm_panel_reliability(ratings, panel_sizes, panel_name):
     sigma2_speaker = components['sigma2_speaker']
     sigma2_rater = components['sigma2_rater']
     sigma2_error = components['sigma2_error']
+    rater_groups = [
+        group for _, group in ratings.groupby('rater_id', sort=False)
+    ]
+    bootstrap_iccs = {panel_size: [] for panel_size in panel_sizes}
+    for _ in range(n_boot):
+        sampled_groups = rng.integers(len(rater_groups), size=len(rater_groups))
+        bootstrap_ratings = pd.concat(
+            [
+                rater_groups[group_index].assign(rater_id=bootstrap_id)
+                for bootstrap_id, group_index in enumerate(sampled_groups)
+            ],
+            ignore_index=True,
+        )
+        try:
+            bootstrap_components = _fit_lmm_variance_components(
+                bootstrap_ratings, f'{panel_name} bootstrap'
+            )
+        except (RuntimeError, ValueError, np.linalg.LinAlgError):
+            continue
+        bootstrap_speaker = bootstrap_components['sigma2_speaker']
+        bootstrap_other = (
+            bootstrap_components['sigma2_rater']
+            + bootstrap_components['sigma2_error']
+        )
+        for panel_size in panel_sizes:
+            denominator = bootstrap_speaker + bootstrap_other / panel_size
+            if denominator > 0:
+                bootstrap_iccs[panel_size].append(
+                    bootstrap_speaker / denominator
+                )
+
     rows = []
     for panel_size in panel_sizes:
         denominator = sigma2_speaker + (sigma2_rater + sigma2_error) / panel_size
+        samples = bootstrap_iccs[panel_size]
+        lower, upper = (
+            np.percentile(samples, [2.5, 97.5])
+            if samples else (np.nan, np.nan)
+        )
         rows.append({
             'Panel Size': panel_size,
             'ICC_LMM': sigma2_speaker / denominator if denominator > 0 else np.nan,
+            'ICC_LMM 95% CI lower': lower,
+            'ICC_LMM 95% CI upper': upper,
         })
     return rows
 
@@ -3655,7 +3730,7 @@ def compare_panel_variants(
                 df_student_ratings, df_exp, output_dir=Path(tmpdir),
                 student_panel_sizes=list(range(1, 91)),
                 expert_panel_sizes=k_sizes,
-                n_sims=n_sims, seed=seed,
+                n_sims=n_sims, seed=seed, n_boot=0,
             )
 
         # Expert Krippendorff alpha
