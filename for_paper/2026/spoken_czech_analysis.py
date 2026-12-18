@@ -49,6 +49,11 @@ EXPERT_GLOBAL_CRITERIA = [c for c in EXPERT_CRITERIA if c.startswith('Global:')]
 EXPERT_TASK2_ONLY_CRITERIA = [c for c in EXPERT_CRITERIA if c.startswith('Task2:')]
 
 
+def _save_figure(fig, pdf_path, **kwargs):
+    fig.savefig(pdf_path, **kwargs)
+    fig.savefig(Path(pdf_path).with_suffix('.png'), **kwargs)
+
+
 def recording_key(recording):
     match = re.search(r'(A\d+).*?(\d{6}_\d{2})', str(recording))
     key = f'{match.group(1)}-{match.group(2)}' if match else None
@@ -457,9 +462,149 @@ def screening_and_profiles(df_ratings, adult_scores, output_dir=Path('outputs'),
     )
     fig.suptitle('Student rating distributions by recording and criterion', y=1.05)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
-    fig.savefig(output_dir / 'fig1_recording_profiles.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig1_recording_profiles.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_rater_summary, df_screening_sensitivity, df_recording_profiles
+
+
+def expert_screening_and_profiles(
+    df_expert_ratings, df_student_ratings, output_dir=Path('outputs')
+):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    score_columns = {
+        'Task 2 + Global (% of maximum)': 'Expert_Task2_Global_Percent',
+        'Full exam (% of maximum)': 'Expert_Full_Exam_Percent',
+    }
+    expert_recordings = set(df_expert_ratings['Recording_Key'].dropna())
+    student_recordings = set(
+        df_student_ratings['Recording'].map(recording_key).dropna()
+    )
+    common_recordings = expert_recordings & student_recordings
+    print(
+        f'\nRecording samples: students={len(student_recordings)}, '
+        f'experts={len(expert_recordings)}, shared={len(common_recordings)}, '
+        f'expert-only={len(expert_recordings - student_recordings)}, '
+        f'union={len(expert_recordings | student_recordings)}'
+    )
+
+    expert_ids = df_expert_ratings['expert id'].drop_duplicates()
+    recording_keys = df_expert_ratings['Recording_Key'].drop_duplicates()
+    expected_cells = len(expert_ids) * len(recording_keys)
+    rater_rows = []
+    missing_cells = 0
+    for label, column in score_columns.items():
+        scores_by_expert = df_expert_ratings.pivot(
+            index='expert id', columns='Recording_Key', values=column
+        ).reindex(index=expert_ids, columns=recording_keys)
+        missing_cells += int(scores_by_expert.isna().sum().sum())
+        per_expert = pd.DataFrame({
+            'Mean': scores_by_expert.mean(axis=1),
+            'SD': scores_by_expert.std(axis=1, ddof=0),
+            'Range': scores_by_expert.max(axis=1) - scores_by_expert.min(axis=1),
+            'Missing': scores_by_expert.isna().sum(axis=1),
+        })
+        extreme_missingness = int(
+            per_expert['Missing'].ge(max(1, int(np.ceil(len(recording_keys) * 0.25)))).sum()
+        )
+        for measure in per_expert.columns:
+            if measure == 'Missing':
+                continue
+            values = per_expert[measure].dropna()
+            rater_rows.append({
+                'Score': label,
+                'Measure': measure,
+                'Median across experts': values.median(),
+                'IQR across experts': values.quantile(0.75) - values.quantile(0.25),
+                'Zero-variance experts': int(per_expert['SD'].eq(0).sum())
+                if measure == 'SD' else np.nan,
+                'Experts with extreme missingness': extreme_missingness
+                if measure == 'SD' else np.nan,
+            })
+    print(
+        f'Expert total-score ratings: {missing_cells}/'
+        f'{expected_cells * len(score_columns)} missing cells across '
+        f'{len(expert_ids)} experts × {len(recording_keys)} recordings × '
+        f'{len(score_columns)} totals'
+    )
+    df_expert_rater_summary = pd.DataFrame(rater_rows)
+    print('\nExpert-level distributions across the full expert recording sample:')
+    print(df_expert_rater_summary.to_string(
+        index=False, float_format=lambda x: f'{x:.2f}'
+    ))
+
+    profile_rows = []
+    for recording_key_value, group in df_expert_ratings.groupby('Recording_Key'):
+        row = {
+            'Recording': group['Recording'].iloc[0],
+            'Recording_Key': recording_key_value,
+            'Shared with students': recording_key_value in common_recordings,
+            'Expert ratings': group['expert id'].nunique(),
+        }
+        for label, column in score_columns.items():
+            values = group[column].dropna()
+            row[f'{label} mean'] = values.mean()
+            row[f'{label} SD'] = values.std(ddof=1)
+            row[f'{label} median'] = values.median()
+            row[f'{label} IQR'] = values.quantile(0.75) - values.quantile(0.25)
+        profile_rows.append(row)
+    df_expert_recording_profiles = pd.DataFrame(profile_rows)
+    df_expert_recording_profiles = df_expert_recording_profiles.sort_values(
+        'Full exam (% of maximum) mean', ascending=False
+    ).reset_index(drop=True)
+    print('\nExpert recording profiles (all recordings, both score totals):')
+    print(df_expert_recording_profiles.drop(columns='Recording_Key').to_string(
+        index=False, float_format=lambda x: f'{x:.2f}'
+    ))
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 10), sharey=True)
+    positions = np.arange(len(df_expert_recording_profiles))
+    all_scores = df_expert_ratings[list(score_columns.values())].to_numpy().ravel()
+    all_scores = all_scores[np.isfinite(all_scores)]
+    x_min = max(0, np.floor((all_scores.min() - 5) / 5) * 5)
+    x_max = min(100, np.ceil((all_scores.max() + 5) / 5) * 5)
+    if x_min == x_max:
+        x_min = max(0, x_min - 5)
+        x_max = min(100, x_max + 5)
+    for ax, (label, column) in zip(axes, score_columns.items()):
+        groups = [
+            df_expert_ratings.loc[
+                df_expert_ratings['Recording_Key'].eq(recording_key_value), column
+            ].dropna().to_numpy()
+            for recording_key_value in df_expert_recording_profiles['Recording_Key']
+        ]
+        boxplot = ax.boxplot(
+            groups, vert=False, positions=positions, widths=0.62,
+            patch_artist=True, showfliers=False
+        )
+        for patch in boxplot['boxes']:
+            patch.set_facecolor('#D9D9D9')
+            patch.set_edgecolor('#333333')
+        rng = np.random.default_rng(42)
+        for position, values in zip(positions, groups):
+            ax.scatter(
+                values, position + rng.uniform(-0.12, 0.12, len(values)),
+                color='#333333', s=16, alpha=0.65, zorder=3
+            )
+        ax.set_xlim(x_min, x_max)
+        ax.set_xticks(np.arange(x_min, x_max + 1, 5))
+        ax.set_xlabel('Expert score (% of rubric maximum)')
+        ax.set_title(label)
+        ax.grid(axis='x', alpha=0.2)
+    axes[0].set_yticks(positions, df_expert_recording_profiles['Recording'].astype(str))
+    for tick, shared in zip(
+        axes[0].get_yticklabels(), df_expert_recording_profiles['Shared with students']
+    ):
+        tick.set_fontweight('bold' if shared else 'normal')
+    fig.suptitle('Expert total-score distributions across all recordings', y=0.99)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    _save_figure(
+        fig,
+        output_dir / 'fig_expert_recording_profiles.pdf',
+        dpi=150, bbox_inches='tight'
+    )
+    plt.close(fig)
+    return df_expert_rater_summary, df_expert_recording_profiles
 
 
 def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
@@ -506,7 +651,7 @@ def disagreement_profiles(df_ratings, output_dir=Path('outputs')):
     ax.set_title('Recording-level listener disagreement')
     fig.tight_layout()
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    fig.savefig(Path(output_dir) / 'recording_disagreement_heatmap.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, Path(output_dir) / 'recording_disagreement_heatmap.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_disagreement
 
@@ -696,7 +841,7 @@ def criterion_alignment(df_ratings, adult_scores, n_boot=2000, output_dir=Path('
     ax.legend(ncol=2, fontsize=8)
     fig.tight_layout()
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    fig.savefig(Path(output_dir) / 'fig3_criterion_alignment.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, Path(output_dir) / 'fig3_criterion_alignment.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return df_table3, df_model
 
@@ -837,7 +982,7 @@ def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=100
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig1_bootstrap_alpha_distributions.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig1_bootstrap_alpha_distributions.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return summary
 
@@ -910,7 +1055,7 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig2_panel_size_stability.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig2_panel_size_stability.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return result
 
@@ -1162,9 +1307,6 @@ def parallel_panel_reliability_analysis(
         expert_result = correlation_result[
             correlation_result['Rater Group'].eq(expert_group_name)
         ]
-        expert_sensitivity_result = correlation_result[
-            correlation_result['Rater Group'].eq(sensitivity_group_name)
-        ]
         fig, ax = plt.subplots(figsize=(10, 6))
         ax.plot(
             student_result['Panel Size'], student_result['Median Reliability'],
@@ -1183,12 +1325,6 @@ def parallel_panel_reliability_analysis(
             expert_result['Panel Size'], expert_result['95% CI lower'],
             expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
         )
-        ax.plot(
-            expert_sensitivity_result['Panel Size'],
-            expert_sensitivity_result['Median Reliability'],
-            color='#CC79A7', linewidth=2, linestyle=':', marker='D',
-            label=f'Adult experts ({len(shared_recordings)} shared recordings)',
-        )
         ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='Acceptable reliability (0.80)')
         ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
@@ -1201,7 +1337,7 @@ def parallel_panel_reliability_analysis(
         )
         ax.set_ylabel(y_label)
         ax.set_xlim(0, max(student_panel_sizes) + 3)
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0.4, 1)
         ax.text(
             0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
             va='bottom',
@@ -1211,8 +1347,9 @@ def parallel_panel_reliability_analysis(
         ax.set_title(f'{correlation} parallel-panel reliability by rater group')
         fig.tight_layout()
         suffix = '' if correlation == 'Pearson' else '_spearman'
-        fig.savefig(
-            output_dir / f'fig2_panel_size_calibration{suffix}.png',
+        _save_figure(
+            fig,
+            output_dir / f'fig2_panel_size_calibration{suffix}.pdf',
             dpi=300, bbox_inches='tight',
         )
         plt.close(fig)
@@ -1241,8 +1378,9 @@ def parallel_panel_reliability_analysis(
     ax.set_title('Student parallel-panel reliability by rating criterion')
     ax.legend(loc='lower right')
     fig.tight_layout()
-    fig.savefig(
-        output_dir / 'fig2_student_criteria_panel_size.png',
+    _save_figure(
+        fig,
+        output_dir / 'fig2_student_criteria_panel_size.pdf',
         dpi=300, bbox_inches='tight',
     )
     plt.close(fig)
@@ -1278,8 +1416,9 @@ def parallel_panel_reliability_analysis(
     ax.set_title('Expert parallel-panel reliability by criterion')
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
     fig.tight_layout()
-    fig.savefig(
-        output_dir / 'fig2_expert_criteria_panel_size.png',
+    _save_figure(
+        fig,
+        output_dir / 'fig2_expert_criteria_panel_size.pdf',
         dpi=300, bbox_inches='tight',
     )
     plt.close(fig)
@@ -1349,6 +1488,359 @@ def parallel_panel_reliability_analysis(
     return result
 
 
+def _fit_lmm_variance_components(ratings, panel_name):
+    import statsmodels.formula.api as smf
+
+    data = ratings[['recording_id', 'rater_id', 'score']].copy()
+    data['score'] = pd.to_numeric(data['score'], errors='raise')
+    data = data.dropna(subset=['recording_id', 'rater_id', 'score'])
+    if data.empty or not np.isfinite(data['score'].to_numpy(dtype=float)).all():
+        raise ValueError(f'{panel_name} ratings must contain finite scores and IDs')
+    if data['recording_id'].nunique() < 2 or data['rater_id'].nunique() < 2:
+        raise ValueError(f'{panel_name} ratings need at least two recordings and raters')
+
+    model = smf.mixedlm(
+        'score ~ 1',
+        data,
+        groups=np.ones(len(data)),
+        re_formula='0',
+        vc_formula={
+            'speaker': '0 + C(recording_id)',
+            'rater': '0 + C(rater_id)',
+        },
+    )
+    result = None
+    fit_errors = []
+    for optimizer in ('lbfgs', 'powell'):
+        try:
+            candidate = model.fit(reml=True, method=optimizer, disp=False)
+            if candidate.converged:
+                result = candidate
+                break
+            fit_errors.append(f'{optimizer} did not converge')
+        except Exception as error:
+            fit_errors.append(f'{optimizer}: {error}')
+    if result is None:
+        raise RuntimeError(
+            f'{panel_name} REML mixed model failed to converge '
+            f'({"; ".join(fit_errors)})'
+        )
+
+    variance_components = dict(zip(
+        result.model.exog_vc.names, result.vcomp
+    ))
+    return {
+        'sigma2_speaker': float(variance_components['speaker']),
+        'sigma2_rater': float(variance_components['rater']),
+        'sigma2_error': float(result.scale),
+    }
+
+
+def lmm_panel_icc_analysis(
+        df_student_ratings, df_expert_ratings, df_parallel_panel_reliability,
+        output_dir=Path('outputs')):
+    required_columns = {
+        'Correlation', 'Rater Group', 'Panel Size', 'Median Reliability',
+        '95% CI lower', '95% CI upper',
+    }
+    if not required_columns.issubset(df_parallel_panel_reliability.columns):
+        raise ValueError('Parallel-panel results are missing required reliability columns')
+
+    student_ratings = df_student_ratings[
+        ['Recording', 'Rater', 'Overall_Proficiency']
+    ].rename(columns={
+        'Recording': 'recording_id',
+        'Rater': 'rater_id',
+        'Overall_Proficiency': 'score',
+    })
+    expert_ratings = df_expert_ratings[
+        ['Recording', 'expert id', 'Expert_Task2_Global_Percent']
+    ].rename(columns={
+        'Recording': 'recording_id',
+        'expert id': 'rater_id',
+        'Expert_Task2_Global_Percent': 'score',
+    })
+    expert_group = (
+        f'Experts ({df_expert_ratings["Recording"].nunique()} recordings)'
+    )
+    panels = [
+        ('Students', student_ratings),
+        (expert_group, expert_ratings),
+    ]
+
+    component_rows = []
+    comparison_frames = []
+    for panel_name, ratings in panels:
+        components = _fit_lmm_variance_components(ratings, panel_name)
+        sigma2_speaker = components['sigma2_speaker']
+        sigma2_rater = components['sigma2_rater']
+        sigma2_error = components['sigma2_error']
+        denominator = sigma2_speaker + sigma2_rater + sigma2_error
+        icc21 = sigma2_speaker / denominator if denominator > 0 else np.nan
+        component_rows.append({
+            'Rater Group': panel_name,
+            'sigma^2_speaker': sigma2_speaker,
+            'sigma^2_rater': sigma2_rater,
+            'sigma^2_error': sigma2_error,
+            'ICC(2,1)': icc21,
+        })
+
+        empirical = df_parallel_panel_reliability.loc[
+            df_parallel_panel_reliability['Correlation'].eq('Pearson')
+            & df_parallel_panel_reliability['Rater Group'].eq(panel_name)
+        ].copy()
+        if empirical.empty or empirical['Median Reliability'].isna().any():
+            raise ValueError(
+                f'Pearson bootstrap results are missing or undefined for {panel_name}'
+            )
+        panel_sizes = pd.to_numeric(empirical['Panel Size'], errors='raise')
+        if panel_sizes.le(0).any():
+            raise ValueError('Panel sizes must be positive')
+        empirical['LMM ICC(2,p)'] = sigma2_speaker / (
+            sigma2_speaker
+            + (sigma2_rater + sigma2_error) / panel_sizes.to_numpy(dtype=float)
+        )
+        empirical['Delta (bootstrap - LMM)'] = (
+            empirical['Median Reliability'] - empirical['LMM ICC(2,p)']
+        )
+        comparison_frames.append(empirical[[
+            'Rater Group', 'Panel Size', 'LMM ICC(2,p)', 'Median Reliability',
+            '95% CI lower', '95% CI upper', 'Delta (bootstrap - LMM)',
+        ]])
+
+    df_components = pd.DataFrame(component_rows)
+    df_comparison = pd.concat(comparison_frames, ignore_index=True).sort_values(
+        ['Rater Group', 'Panel Size']
+    )
+    print('REML LMM variance components and single-rater reliability:')
+    print(df_components.to_string(
+        index=False, float_format=lambda value: f'{value:.4f}'
+    ))
+    print('\nEmpirical bootstrap vs. infinite-population LMM ICC(2,p):')
+    print(df_comparison.to_string(
+        index=False, float_format=lambda value: f'{value:.4f}'
+    ))
+
+    component_by_group = df_components.set_index('Rater Group')
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.5), sharey=True)
+    for ax, (panel_name, _) in zip(axes, panels):
+        empirical = df_comparison.loc[
+            df_comparison['Rater Group'].eq(panel_name)
+        ].sort_values('Panel Size')
+        panel_sizes = empirical['Panel Size'].to_numpy(dtype=int)
+        components = component_by_group.loc[panel_name]
+        theory_sizes = np.arange(1, panel_sizes.max() + 1)
+        theoretical = components['sigma^2_speaker'] / (
+            components['sigma^2_speaker']
+            + (
+                components['sigma^2_rater']
+                + components['sigma^2_error']
+            ) / theory_sizes
+        )
+        ax.plot(
+            theory_sizes, theoretical, color='#D55E00', linewidth=2.2,
+            label='REML LMM theoretical ICC(2,p)',
+        )
+        ax.plot(
+            panel_sizes, empirical['Median Reliability'], color='#0072B2',
+            linestyle='--', marker='o', linewidth=1.8,
+            label='Empirical bootstrap median',
+        )
+        ax.fill_between(
+            panel_sizes, empirical['95% CI lower'], empirical['95% CI upper'],
+            color='#0072B2', alpha=0.16, label='Empirical 95% bootstrap CI',
+        )
+        ax.axhline(
+            0.80, color='#7F7F7F', linestyle=':', linewidth=1,
+            label='ICC = 0.80',
+        )
+        ax.axhline(
+            0.90, color='#009E73', linestyle=':', linewidth=1,
+            label='ICC = 0.90',
+        )
+        ax.set_title(panel_name)
+        ax.set_xlabel('Panel size (p)')
+        ax.set_xlim(0, panel_sizes.max() + 1)
+        ax.set_ylim(0, 1)
+        ax.set_xticks(panel_sizes)
+        ax.grid(axis='y', alpha=0.2)
+        ax.legend(fontsize=8, loc='lower right')
+    axes[0].set_ylabel('Reliability')
+    fig.suptitle('Empirical and LMM theoretical parallel-panel reliability')
+    fig.text(
+        0.5, 0.015,
+        'LMM projects infinite-population reliability without finite-pool '
+        'rater collision.',
+        ha='center', fontsize=9,
+    )
+    fig.tight_layout(rect=(0, 0.05, 1, 0.94))
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _save_figure(
+        fig, output_dir / 'fig_lmm_unbiased_icc.pdf',
+        dpi=300, bbox_inches='tight',
+    )
+    plt.close(fig)
+    return df_components, df_comparison
+
+
+def parallel_panel_icc_validation(
+        df_student_ratings, df_parallel_panel_reliability,
+        output_dir=Path('outputs'), panel_sizes=None):
+    if panel_sizes is None:
+        panel_sizes = [5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90]
+    panel_sizes = list(panel_sizes)
+    if (
+        not panel_sizes
+        or len(set(panel_sizes)) != len(panel_sizes)
+        or any(
+            not isinstance(size, (int, np.integer)) or size < 1
+            for size in panel_sizes
+        )
+    ):
+        raise ValueError('Panel sizes must be unique positive integers')
+    required_columns = {
+        'Correlation', 'Rater Group', 'Panel Size', 'Median Reliability',
+        '95% CI lower', '95% CI upper',
+    }
+    if not required_columns.issubset(df_parallel_panel_reliability.columns):
+        raise ValueError('Parallel-panel results are missing required reliability columns')
+
+    df_validation = (
+        df_parallel_panel_reliability.loc[
+            df_parallel_panel_reliability['Correlation'].eq('Pearson')
+            & df_parallel_panel_reliability['Rater Group'].eq('Students')
+            & df_parallel_panel_reliability['Panel Size'].isin(panel_sizes)
+        ]
+        .set_index('Panel Size')
+        .reindex(panel_sizes)
+    )
+    if df_validation['Median Reliability'].isna().any():
+        raise ValueError('The empirical student bootstrap is missing a requested panel size')
+
+    student_matrix = (
+        df_student_ratings
+        .pivot(index='Recording', columns='Rater', values='Overall_Proficiency')
+        .sort_index()
+        .to_numpy(dtype=float)
+    )
+    if student_matrix.shape != (8, 90) or not np.isfinite(student_matrix).all():
+        raise ValueError(
+            'ICC validation requires the complete 90-student by 8-recording matrix'
+        )
+
+    n_recordings, n_students = student_matrix.shape
+    grand_mean = student_matrix.mean()
+    ms_speaker = n_students * np.square(
+        student_matrix.mean(axis=1) - grand_mean
+    ).sum() / (n_recordings - 1)
+    ms_rater = n_recordings * np.square(
+        student_matrix.mean(axis=0) - grand_mean
+    ).sum() / (n_students - 1)
+    residuals = (
+        student_matrix
+        - student_matrix.mean(axis=1, keepdims=True)
+        - student_matrix.mean(axis=0, keepdims=True)
+        + grand_mean
+    )
+    ms_error = np.square(residuals).sum() / ((n_recordings - 1) * (n_students - 1))
+    sigma2_speaker = (ms_speaker - ms_error) / n_students
+    sigma2_rater = (ms_rater - ms_error) / n_recordings
+    sigma2_error = ms_error
+    icc21_anova, _ = compute_icc(student_matrix)
+    icc21_from_components = sigma2_speaker / (
+        sigma2_speaker + sigma2_rater + sigma2_error
+    )
+    if not np.isclose(icc21_anova, icc21_from_components):
+        raise ValueError('Variance-component ICC(2,1) does not match compute_icc')
+
+    panel_size_values = np.asarray(panel_sizes, dtype=int)
+    df_validation['ICC_anova'] = sigma2_speaker / (
+        sigma2_speaker + (sigma2_rater + sigma2_error) / panel_size_values
+    )
+    df_validation['Delta'] = (
+        df_validation['Median Reliability'] - df_validation['ICC_anova']
+    )
+    mae = df_validation['Delta'].abs().mean()
+    max_abs_delta = df_validation['Delta'].abs().max()
+    print('Theoretical ANOVA variance components (single-rater):')
+    print(pd.Series({
+        'sigma^2_speaker': sigma2_speaker,
+        'sigma^2_rater': sigma2_rater,
+        'sigma^2_error': sigma2_error,
+        'ICC(2,1)': icc21_anova,
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print('\nEmpirical bootstrap vs. theoretical ICC(2,m):')
+    print(df_validation[[
+        'ICC_anova', 'Median Reliability', '95% CI lower', '95% CI upper', 'Delta'
+    ]].rename(columns={
+        'ICC_anova': 'ICC_anova(2,m)',
+        'Median Reliability': 'ICC_emp(m)',
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print(
+        f'\nValidation discrepancy: MAE = {mae:.4f}; '
+        f'Max |Delta| = {max_abs_delta:.4f}.'
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    delta_ax = ax.twinx()
+    empirical = df_validation['Median Reliability'].to_numpy(dtype=float)
+    ci_lower = df_validation['95% CI lower'].to_numpy(dtype=float)
+    ci_upper = df_validation['95% CI upper'].to_numpy(dtype=float)
+    theoretical = df_validation['ICC_anova'].to_numpy(dtype=float)
+    delta = df_validation['Delta'].to_numpy(dtype=float)
+    ax.plot(
+        panel_size_values, theoretical, color='#D55E00', linewidth=2.2,
+        label='Theoretical ANOVA ICC(2,m)',
+    )
+    ax.plot(
+        panel_size_values, empirical, color='#0072B2', linewidth=1.8,
+        linestyle='--', marker='o', label='Empirical bootstrap median',
+    )
+    ax.fill_between(
+        panel_size_values, ci_lower, ci_upper, color='#0072B2', alpha=0.16,
+        label='Empirical 95% bootstrap CI',
+    )
+    ax.axhline(0.80, color='#7F7F7F', linestyle=':', linewidth=1, label='ICC = 0.80')
+    ax.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
+    delta_ax.axhline(0, color='#7F7F7F', linestyle='--', linewidth=1)
+    delta_ax.plot(
+        panel_size_values, delta, color='#CC79A7', linestyle='-.',
+        marker='D', markersize=4, linewidth=1.5, label='Delta (empirical - ANOVA)',
+    )
+    ax.set_ylabel('Inter-Rater Reliability / ICC')
+    delta_ax.set_ylabel('Delta (ICC_emp - ICC_anova)', color='#9A4C7A')
+    delta_ax.tick_params(axis='y', labelcolor='#9A4C7A')
+    ax.set_xlabel('Student Panel Size (m)')
+    icc_min = min(float(ci_lower.min()), float(theoretical.min()), float(empirical.min()))
+    icc_max = max(float(ci_upper.max()), float(theoretical.max()), float(empirical.max()))
+    icc_padding = max(0.02, (icc_max - icc_min) * 0.08)
+    ax.set_ylim(0.6, min(1, icc_max + icc_padding))
+    x_padding = max(1, (panel_size_values.max() - panel_size_values.min()) * 0.04)
+    ax.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
+    ax.set_xticks(panel_size_values)
+    delta_limit = max(0.005, max_abs_delta * 1.2)
+    delta_ax.set_ylim(-delta_limit, delta_limit)
+    ax.set_title('Empirical and ANOVA parallel-panel ICC validation')
+    handles, labels = ax.get_legend_handles_labels()
+    delta_handles, delta_labels = delta_ax.get_legend_handles_labels()
+    ax.legend(
+        handles + delta_handles, labels + delta_labels,
+        loc='lower right', ncol=2, fontsize=8,
+    )
+    ax.text(
+        0.98, 0.15, f'MAE = {mae:.4f}\nMax |Delta| = {max_abs_delta:.4f}',
+        transform=ax.transAxes, ha='right', va='bottom',
+        bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
+    )
+    fig.tight_layout()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _save_figure(fig, output_dir / 'icc_empirical_anova_validation.pdf', dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    return df_validation
+
+
 def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
     data = df_ratings[['Rater', 'Recording', 'Overall_Proficiency']].dropna().copy()
     data['y_norm'] = (data['Overall_Proficiency'] - 1) / 9
@@ -1403,7 +1895,7 @@ def mfrm_analysis(df_ratings, output_dir=Path('outputs')):
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig3_mfrm_rater_calibration.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig3_mfrm_rater_calibration.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return result
 
@@ -1477,7 +1969,7 @@ def scale_equating_analysis(df_ratings, output_dir=Path('outputs'), label_map=No
     fig.tight_layout()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_dir / 'fig4_scale_equating_bland_altman.png', dpi=150, bbox_inches='tight')
+    _save_figure(fig, output_dir / 'fig4_scale_equating_bland_altman.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
     return grouped
 
