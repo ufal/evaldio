@@ -1205,42 +1205,21 @@ def parallel_panel_reliability_analysis(
 
     criterion_rows = []
     for domain in DOMAINS:
-        criterion_wide = (
-            df_student_ratings
-            .pivot(index='Recording', columns='Rater', values=domain)
-            .reindex(index=student_wide.index, columns=student_wide.columns)
-        )
-        matrix = criterion_wide.to_numpy(dtype=float)
-        if not np.isfinite(matrix).all():
-            raise ValueError(f'Student {domain} ratings must be complete for every rater and recording')
-        for panel_size in student_panel_sizes:
-            samples_a = rng.integers(matrix.shape[1], size=(n_sims, panel_size))
-            samples_b = rng.integers(matrix.shape[1], size=(n_sims, panel_size))
-            panel_a = matrix[:, samples_a].mean(axis=2).T
-            panel_b = matrix[:, samples_b].mean(axis=2).T
-            values = parallel_correlations(panel_a, panel_b, 'Pearson')
-            valid = values[np.isfinite(values)]
-            if not len(valid):
-                print(
-                    f'No defined Pearson correlations for {domain} student '
-                    f'panel size {panel_size}; reporting undefined reliability'
-                )
-                lower = upper = median = np.nan
-            else:
-                lower, upper = np.percentile(valid, [2.5, 97.5])
-                median = np.median(valid)
-            criterion_rows.append({
-                'Criterion': domain,
-                'Panel Size': panel_size,
-                'Median Reliability': median,
-                '95% CI lower': lower,
-                '95% CI upper': upper,
-            })
+        ratings = df_student_ratings[
+            ['Recording', 'Rater', domain]
+        ].rename(columns={
+            'Recording': 'recording_id',
+            'Rater': 'rater_id',
+            domain: 'score',
+        })
+        for panel_result in _lmm_panel_reliability(
+                ratings, student_panel_sizes, f'Student {domain}'):
+            criterion_rows.append({'Criterion': domain, **panel_result})
     student_criterion_result = pd.DataFrame(criterion_rows)
-    print('Student parallel-panel reliability by criterion (Pearson):')
+    print('Student parallel-panel reliability by criterion (LMM ICC(2,p)):')
     print(student_criterion_result.groupby('Criterion').agg(
         panel_sizes=('Panel Size', 'count'),
-        median_reliability=('Median Reliability', 'median'),
+        median_icc_lmm=('ICC_LMM', 'median'),
     ).to_string(float_format=lambda value: f'{value:.3f}'))
 
     expert_measure_columns = [
@@ -1250,7 +1229,7 @@ def parallel_panel_reliability_analysis(
     ]
     expert_panel_rows = []
     for measure in expert_measure_columns:
-        measure_ratings = df_expert_ratings[['Recording', measure]].copy()
+        measure_ratings = df_expert_ratings[['Recording', 'expert id', measure]].copy()
         measure_ratings[measure] = pd.to_numeric(measure_ratings[measure], errors='raise')
         if measure_ratings[measure].isna().any() or not np.isfinite(
                 measure_ratings[measure].to_numpy(dtype=float)).all():
@@ -1264,42 +1243,24 @@ def parallel_panel_reliability_analysis(
                 f'{measure} must have recordings and enough assigned experts '
                 'for the requested panel sizes'
             )
-        for panel_size in expert_panel_sizes:
-            panel_a = np.empty((n_sims, len(recordings)))
-            panel_b = np.empty_like(panel_a)
-            for recording_index, scores in enumerate(recordings):
-                samples_a = rng.integers(len(scores), size=(n_sims, panel_size))
-                samples_b = rng.integers(len(scores), size=(n_sims, panel_size))
-                panel_a[:, recording_index] = scores[samples_a].mean(axis=1)
-                panel_b[:, recording_index] = scores[samples_b].mean(axis=1)
-            values = parallel_correlations(panel_a, panel_b, 'Pearson')
-            valid = values[np.isfinite(values)]
-            if not len(valid):
-                print(
-                    f'No defined Pearson correlations for expert measure {measure} '
-                    f'at panel size {panel_size}; reporting undefined reliability'
-                )
-                lower = upper = median = np.nan
-            else:
-                lower, upper = np.percentile(valid, [2.5, 97.5])
-                median = np.median(valid)
-            expert_panel_rows.append({
-                'Measure': measure,
-                'Panel Size': panel_size,
-                'Median Reliability': median,
-                '95% CI lower': lower,
-                '95% CI upper': upper,
-            })
+        ratings = measure_ratings.rename(columns={
+            'Recording': 'recording_id',
+            'expert id': 'rater_id',
+            measure: 'score',
+        })
+        for panel_result in _lmm_panel_reliability(
+                ratings, expert_panel_sizes, f'Expert {measure}'):
+            expert_panel_rows.append({'Measure': measure, **panel_result})
     expert_criterion_result = pd.DataFrame(expert_panel_rows)
     expert_criterion_labels = {
         **{criterion: criterion for criterion in EXPERT_CRITERIA},
         'Expert_Task2_Global_Percent': 'Task 2 + Global total (%)',
         'Expert_Full_Exam_Percent': 'Full exam total (%)',
     }
-    print('Expert parallel-panel reliability by criterion (Pearson):')
+    print('Expert parallel-panel reliability by criterion (LMM ICC(2,p)):')
     print(expert_criterion_result.groupby('Measure', sort=False).agg(
         panel_sizes=('Panel Size', 'count'),
-        median_reliability=('Median Reliability', 'median'),
+        median_icc_lmm=('ICC_LMM', 'median'),
     ).to_string(float_format=lambda value: f'{value:.3f}'))
 
     output_dir = Path(output_dir)
@@ -1307,50 +1268,68 @@ def parallel_panel_reliability_analysis(
 
     def plot_calibration(correlation, efficiency_note):
         correlation_result = result[result['Correlation'].eq(correlation)]
-        student_result = correlation_result[
-            correlation_result['Rater Group'].eq('Students')
-        ]
-        expert_result = correlation_result[
-            correlation_result['Rater Group'].eq(expert_group_name)
-        ]
+        if correlation == 'Pearson':
+            student_result = student_criterion_result[
+                student_criterion_result['Criterion'].eq('Overall_Proficiency')
+            ]
+            expert_result = expert_criterion_result[
+                expert_criterion_result['Measure'].eq('Expert_Task2_Global_Percent')
+            ]
+            reliability_column = 'ICC_LMM'
+        else:
+            student_result = correlation_result[
+                correlation_result['Rater Group'].eq('Students')
+            ]
+            expert_result = correlation_result[
+                correlation_result['Rater Group'].eq(expert_group_name)
+            ]
+            reliability_column = 'Median Reliability'
         fig, ax = plt.subplots(figsize=(10, 6))
         ax.plot(
-            student_result['Panel Size'], student_result['Median Reliability'],
+            student_result['Panel Size'], student_result[reliability_column],
             color='#0072B2', linewidth=2, marker='o', label='Non-expert students',
         )
-        ax.fill_between(
-            student_result['Panel Size'], student_result['95% CI lower'],
-            student_result['95% CI upper'], color='#0072B2', alpha=0.18,
-        )
+        if correlation != 'Pearson':
+            ax.fill_between(
+                student_result['Panel Size'], student_result['95% CI lower'],
+                student_result['95% CI upper'], color='#0072B2', alpha=0.18,
+            )
         ax.plot(
-            expert_result['Panel Size'], expert_result['Median Reliability'],
+            expert_result['Panel Size'], expert_result[reliability_column],
             color='#D55E00', linewidth=2, linestyle='--', marker='s',
             label=f'Adult experts ({n_expert_recordings} recordings)',
         )
-        ax.fill_between(
-            expert_result['Panel Size'], expert_result['95% CI lower'],
-            expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
-        )
+        if correlation != 'Pearson':
+            ax.fill_between(
+                expert_result['Panel Size'], expert_result['95% CI lower'],
+                expert_result['95% CI upper'], color='#D55E00', alpha=0.18,
+            )
         ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='Acceptable reliability (0.80)')
         ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
                    label='High precision (0.90)')
         ax.set_xlabel('Panel Size (m for students, k for experts)')
         y_label = (
-            'Empirical Parallel-Form Reliability (r = ICC)'
+            'LMM Parallel-Panel Reliability ICC(2,p)'
             if correlation == 'Pearson'
-            else 'Empirical Parallel-Form Reliability (Spearman ρ)'
+            else 'Empirical Parallel-Form Association (Spearman ρ)'
         )
         ax.set_ylabel(y_label)
         ax.set_xlim(0, max(student_panel_sizes) + 3)
         ax.set_ylim(0.4, 1)
-        ax.text(
-            0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
-            va='bottom',
-            bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
-        )
+        if correlation != 'Pearson':
+            ax.text(
+                0.02, 0.03, efficiency_note, transform=ax.transAxes, fontsize=9,
+                va='bottom',
+                bbox={'facecolor': 'white', 'edgecolor': '#CCCCCC', 'alpha': 0.9},
+            )
         ax.legend(loc='lower right')
-        ax.set_title(f'{correlation} parallel-panel reliability by rater group')
+        title = (
+            'LMM ICC(2,p) parallel-panel reliability by rater group'
+            if correlation == 'Pearson'
+            else f'{correlation} parallel-panel association by rater group'
+        )
+        ax.set_title(title)
         fig.tight_layout()
         suffix = '' if correlation == 'Pearson' else '_spearman'
         _save_figure(
@@ -1366,22 +1345,18 @@ def parallel_panel_reliability_analysis(
             student_criterion_result['Criterion'].eq(domain)
         ]
         ax.plot(
-            subset['Panel Size'], subset['Median Reliability'],
+            subset['Panel Size'], subset['ICC_LMM'],
             color=color, linewidth=2, label=DOMAIN_LABELS[domain],
-        )
-        ax.fill_between(
-            subset['Panel Size'], subset['95% CI lower'],
-            subset['95% CI upper'], color=color, alpha=0.16,
         )
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
     ax.axhline(0.90, color='#7F7F7F', linestyle='--', linewidth=1,
                label='High precision (0.90)')
     ax.set_xlabel('Student Panel Size (m)')
-    ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
+    ax.set_ylabel('LMM Parallel-Panel Reliability ICC(2,p)')
     ax.set_xlim(0, max(student_panel_sizes) + 3)
     ax.set_ylim(0, 1)
-    ax.set_title('Student parallel-panel reliability by rating criterion')
+    ax.set_title('Student LMM ICC(2,p) reliability by rating criterion')
     ax.legend(loc='lower right')
     fig.tight_layout()
     _save_figure(
@@ -1397,7 +1372,7 @@ def parallel_panel_reliability_analysis(
         subset = expert_criterion_result[
             expert_criterion_result['Measure'].eq(measure)
         ]
-        if not subset['Median Reliability'].notna().any():
+        if not subset['ICC_LMM'].notna().any():
             ax.plot([], [], color=color, linestyle=':', linewidth=1.2,
                     label=f'{expert_criterion_labels[measure]} (constant)')
             continue
@@ -1405,25 +1380,21 @@ def parallel_panel_reliability_analysis(
             'Expert_Task2_Global_Percent', 'Expert_Full_Exam_Percent'
         }
         ax.plot(
-            subset['Panel Size'], subset['Median Reliability'],
+            subset['Panel Size'], subset['ICC_LMM'],
             color=color, linewidth=2.8 if is_total else 1.5,
             linestyle='--' if is_total else '-',
             marker='o' if is_total else None,
             label=expert_criterion_labels[measure],
-        )
-        ax.fill_between(
-            subset['Panel Size'], subset['95% CI lower'],
-            subset['95% CI upper'], color=color, alpha=0.22 if is_total else 0.07,
         )
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
     ax.axhline(0.90, color='#7F7F7F', linestyle=':', linewidth=1,
                label='High precision (0.90)')
     ax.set_xlabel('Expert Panel Size (k)')
-    ax.set_ylabel('Empirical Parallel-Form Reliability (r = ICC)')
+    ax.set_ylabel('LMM Parallel-Panel Reliability ICC(2,p)')
     ax.set_xticks(expert_panel_sizes)
     ax.set_ylim(0, 1)
-    ax.set_title('Expert parallel-panel reliability by criterion')
+    ax.set_title('Expert LMM ICC(2,p) reliability by criterion and total')
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=8)
     fig.tight_layout()
     _save_figure(
@@ -1544,6 +1515,35 @@ def _fit_lmm_variance_components(ratings, panel_name):
         'sigma2_rater': float(variance_components['rater']),
         'sigma2_error': float(result.scale),
     }
+
+
+def _lmm_panel_reliability(ratings, panel_sizes, panel_name):
+    ratings = ratings.copy()
+    ratings['score'] = pd.to_numeric(ratings['score'], errors='raise')
+    if ratings[['recording_id', 'rater_id', 'score']].isna().any().any():
+        raise ValueError(f'{panel_name} ratings must have complete scores and IDs')
+    if not np.isfinite(ratings['score'].to_numpy(dtype=float)).all():
+        raise ValueError(f'{panel_name} ratings must contain finite scores')
+    if ratings['recording_id'].nunique() < 2 or ratings['rater_id'].nunique() < 2:
+        raise ValueError(f'{panel_name} ratings need at least two recordings and raters')
+    if ratings['score'].nunique() < 2:
+        return [
+            {'Panel Size': panel_size, 'ICC_LMM': np.nan}
+            for panel_size in panel_sizes
+        ]
+
+    components = _fit_lmm_variance_components(ratings, panel_name)
+    sigma2_speaker = components['sigma2_speaker']
+    sigma2_rater = components['sigma2_rater']
+    sigma2_error = components['sigma2_error']
+    rows = []
+    for panel_size in panel_sizes:
+        denominator = sigma2_speaker + (sigma2_rater + sigma2_error) / panel_size
+        rows.append({
+            'Panel Size': panel_size,
+            'ICC_LMM': sigma2_speaker / denominator if denominator > 0 else np.nan,
+        })
+    return rows
 
 
 def lmm_panel_icc_analysis(
