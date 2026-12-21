@@ -1064,9 +1064,11 @@ def panel_stability_analysis(df_ratings, adult_scores, output_dir=Path('outputs'
 def parallel_panel_reliability_analysis(
         df_student_ratings, df_expert_ratings, output_dir=Path('outputs'),
         student_panel_sizes=None, expert_panel_sizes=None, n_sims=2000, seed=43,
-        n_boot=1000, bootstrap_type='parametric'):
-    if bootstrap_type not in ('parametric', 'cluster'):
-        raise ValueError("bootstrap_type must be 'parametric' or 'cluster'")
+        n_boot=1000, bootstrap_type='parametric_random'):
+    if bootstrap_type not in ('cluster', 'parametric_random', 'parametric_fixed'):
+        raise ValueError(
+            "bootstrap_type must be 'cluster', 'parametric_random', or 'parametric_fixed'"
+        )
     student_panel_sizes = student_panel_sizes or list(range(1, 91))
     expert_panel_sizes = expert_panel_sizes or [1, 2, 3, 4, 5]
     rng = np.random.default_rng(seed)
@@ -1513,6 +1515,10 @@ def _fit_lmm_variance_components(ratings, panel_name):
         raise ValueError(f'{panel_name} ratings must contain finite scores and IDs')
     if data['recording_id'].nunique() < 2 or data['rater_id'].nunique() < 2:
         raise ValueError(f'{panel_name} ratings need at least two recordings and raters')
+    data['recording_code'], recording_levels = pd.factorize(
+        data['recording_id'], sort=False
+    )
+    data['rater_code'], _ = pd.factorize(data['rater_id'], sort=False)
 
     model = smf.mixedlm(
         'score ~ 1',
@@ -1520,8 +1526,8 @@ def _fit_lmm_variance_components(ratings, panel_name):
         groups=np.ones(len(data)),
         re_formula='0',
         vc_formula={
-            'speaker': '0 + C(recording_id)',
-            'rater': '0 + C(rater_id)',
+            'speaker': '0 + C(recording_code)',
+            'rater': '0 + C(rater_code)',
         },
     )
     result = None
@@ -1544,8 +1550,14 @@ def _fit_lmm_variance_components(ratings, panel_name):
     variance_components = dict(zip(
         result.model.exog_vc.names, result.vcomp
     ))
+    random_effects = next(iter(result.random_effects.values()))
+    speaker_effects = np.array([
+        random_effects[f'speaker[C(recording_code)[{index}]]']
+        for index in range(len(recording_levels))
+    ], dtype=float)
     return {
         'intercept': float(result.fe_params.iloc[0]),
+        'speaker_effects': speaker_effects,
         'sigma2_speaker': float(variance_components['speaker']),
         'sigma2_rater': float(variance_components['rater']),
         'sigma2_error': float(result.scale),
@@ -1553,18 +1565,26 @@ def _fit_lmm_variance_components(ratings, panel_name):
 
 
 def _cluster_lmm_bootstrap(ratings, n_boot, rng):
-    """Resample complete rater clusters and refit the LMM variance components."""
-    rater_groups = [group for _, group in ratings.groupby('rater_id', sort=False)]
+    """Resample speaker rows and rater columns, then refit the LMM."""
+    speaker, speaker_levels = pd.factorize(ratings['recording_id'], sort=False)
+    rater, rater_levels = pd.factorize(ratings['rater_id'], sort=False)
+    scores = pd.DataFrame({
+        'speaker': speaker, 'rater': rater, 'score': ratings['score'].to_numpy()
+    }).pivot(index='speaker', columns='rater', values='score').reindex(
+        index=range(len(speaker_levels)), columns=range(len(rater_levels))
+    ).to_numpy(dtype=float)
     bootstrap_variances = []
     for _ in range(n_boot):
-        sampled_groups = rng.integers(len(rater_groups), size=len(rater_groups))
-        bootstrap_ratings = pd.concat(
-            [
-                rater_groups[group_index].assign(rater_id=bootstrap_id)
-                for bootstrap_id, group_index in enumerate(sampled_groups)
-            ],
-            ignore_index=True,
-        )
+        sampled_speakers = rng.integers(len(speaker_levels), size=len(speaker_levels))
+        sampled_raters = rng.integers(len(rater_levels), size=len(rater_levels))
+        sampled_scores = scores[np.ix_(sampled_speakers, sampled_raters)]
+        speaker_ids, rater_ids = np.indices(sampled_scores.shape)
+        observed = np.isfinite(sampled_scores)
+        bootstrap_ratings = pd.DataFrame({
+            'recording_id': speaker_ids[observed],
+            'rater_id': rater_ids[observed],
+            'score': sampled_scores[observed],
+        })
         try:
             bootstrap_components = _fit_lmm_variance_components(
                 bootstrap_ratings, 'Cluster bootstrap'
@@ -1584,8 +1604,7 @@ def _cluster_lmm_bootstrap(ratings, n_boot, rng):
     return np.asarray(bootstrap_variances, dtype=float).reshape(-1, 3)
 
 
-def _parametric_lmm_bootstrap(ratings, components, n_boot, rng):
-    """Simulate the observed crossed design and estimate nonnegative ANOVA components."""
+def _crossed_anova_bootstrap_variances(ratings, simulated):
     speaker, speaker_levels = pd.factorize(ratings['recording_id'], sort=False)
     rater, rater_levels = pd.factorize(ratings['rater_id'], sort=False)
     n_speakers, n_raters, n_obs = len(speaker_levels), len(rater_levels), len(ratings)
@@ -1608,12 +1627,6 @@ def _parametric_lmm_bootstrap(ratings, components, n_boot, rng):
     if np.linalg.matrix_rank(moment_matrix) < 3:
         raise ValueError('Cannot estimate crossed ANOVA components for this rating design')
 
-    simulated = (
-        components['intercept']
-        + rng.normal(0, np.sqrt(components['sigma2_speaker']), (n_boot, n_speakers))[:, speaker]
-        + rng.normal(0, np.sqrt(components['sigma2_rater']), (n_boot, n_raters))[:, rater]
-        + rng.normal(0, np.sqrt(components['sigma2_error']), (n_boot, n_obs))
-    )
     grand = np.square(simulated.sum(axis=1)) / n_obs
     sums_of_squares = np.stack([
         (np.square(simulated @ speaker_design) / speaker_counts).sum(axis=1) - grand,
@@ -1624,11 +1637,49 @@ def _parametric_lmm_bootstrap(ratings, components, n_boot, rng):
     return np.maximum(np.linalg.solve(moment_matrix, sums_of_squares.T).T, 0)
 
 
+def _parametric_lmm_bootstrap(ratings, components, n_boot, rng):
+    """Draw new speaker/rater effects and estimate nonnegative ANOVA components."""
+    speaker, speaker_levels = pd.factorize(ratings['recording_id'], sort=False)
+    rater, rater_levels = pd.factorize(ratings['rater_id'], sort=False)
+    simulated = (
+        components['intercept']
+        + rng.normal(
+            0, np.sqrt(components['sigma2_speaker']),
+            (n_boot, len(speaker_levels)),
+        )[:, speaker]
+        + rng.normal(
+            0, np.sqrt(components['sigma2_rater']),
+            (n_boot, len(rater_levels)),
+        )[:, rater]
+        + rng.normal(0, np.sqrt(components['sigma2_error']), (n_boot, len(ratings)))
+    )
+    return _crossed_anova_bootstrap_variances(ratings, simulated)
+
+
+def _parametric_fixed_lmm_bootstrap(ratings, components, n_boot, rng):
+    """Hold fitted speaker effects fixed while drawing raters and residuals."""
+    speaker, speaker_levels = pd.factorize(ratings['recording_id'], sort=False)
+    rater, rater_levels = pd.factorize(ratings['rater_id'], sort=False)
+    if len(components['speaker_effects']) != len(speaker_levels):
+        raise ValueError('Fitted speaker effects do not match the rating data')
+    simulated = (
+        components['intercept'] + components['speaker_effects'][speaker]
+        + rng.normal(
+            0, np.sqrt(components['sigma2_rater']),
+            (n_boot, len(rater_levels)),
+        )[:, rater]
+        + rng.normal(0, np.sqrt(components['sigma2_error']), (n_boot, len(ratings)))
+    )
+    return _crossed_anova_bootstrap_variances(ratings, simulated)
+
+
 def _lmm_panel_reliability(
         ratings, panel_sizes, panel_name, n_boot=1000, rng=None,
-        bootstrap_type='parametric'):
-    if bootstrap_type not in ('parametric', 'cluster'):
-        raise ValueError("bootstrap_type must be 'parametric' or 'cluster'")
+        bootstrap_type='parametric_random'):
+    if bootstrap_type not in ('cluster', 'parametric_random', 'parametric_fixed'):
+        raise ValueError(
+            "bootstrap_type must be 'cluster', 'parametric_random', or 'parametric_fixed'"
+        )
     if not isinstance(n_boot, (int, np.integer)) or n_boot < 0:
         raise ValueError('The number of LMM bootstrap samples must be a non-negative integer')
     if rng is None:
@@ -1657,12 +1708,14 @@ def _lmm_panel_reliability(
     sigma2_rater = components['sigma2_rater']
     sigma2_error = components['sigma2_error']
     bootstrap_iccs = {panel_size: [] for panel_size in panel_sizes}
-    if bootstrap_type == 'parametric' and n_boot:
+    if bootstrap_type == 'parametric_random' and n_boot:
         bootstrap_variances = _parametric_lmm_bootstrap(ratings, components, n_boot, rng)
-    else:
-        bootstrap_variances = _cluster_lmm_bootstrap(
-            ratings, n_boot, rng
+    elif bootstrap_type == 'parametric_fixed' and n_boot:
+        bootstrap_variances = _parametric_fixed_lmm_bootstrap(
+            ratings, components, n_boot, rng
         )
+    else:
+        bootstrap_variances = _cluster_lmm_bootstrap(ratings, n_boot, rng)
     for bootstrap_speaker, bootstrap_rater, bootstrap_error in bootstrap_variances:
         bootstrap_other = bootstrap_rater + bootstrap_error
         for panel_size in panel_sizes:
