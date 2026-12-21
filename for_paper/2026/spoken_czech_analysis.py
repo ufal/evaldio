@@ -1552,6 +1552,39 @@ def _fit_lmm_variance_components(ratings, panel_name):
     }
 
 
+def _cluster_lmm_bootstrap(ratings, components, n_boot, rng):
+    """Resample complete rater clusters and refit the LMM variance components."""
+    del components
+    rater_groups = [group for _, group in ratings.groupby('rater_id', sort=False)]
+    bootstrap_variances = []
+    for _ in range(n_boot):
+        sampled_groups = rng.integers(len(rater_groups), size=len(rater_groups))
+        bootstrap_ratings = pd.concat(
+            [
+                rater_groups[group_index].assign(rater_id=bootstrap_id)
+                for bootstrap_id, group_index in enumerate(sampled_groups)
+            ],
+            ignore_index=True,
+        )
+        try:
+            bootstrap_components = _fit_lmm_variance_components(
+                bootstrap_ratings, 'Cluster bootstrap'
+            )
+        except (RuntimeError, ValueError, np.linalg.LinAlgError):
+            continue
+        bootstrap_variances.append([
+            bootstrap_components['sigma2_speaker'],
+            bootstrap_components['sigma2_rater'],
+            bootstrap_components['sigma2_error'],
+        ])
+    if n_boot and len(bootstrap_variances) < n_boot:
+        warnings.warn(
+            f'{n_boot - len(bootstrap_variances)} of {n_boot} cluster bootstrap '
+            'fits failed', RuntimeWarning
+        )
+    return np.asarray(bootstrap_variances, dtype=float).reshape(-1, 3)
+
+
 def _parametric_lmm_bootstrap(ratings, components, n_boot, rng):
     """Simulate the observed crossed design and estimate nonnegative ANOVA components."""
     speaker, speaker_levels = pd.factorize(ratings['recording_id'], sort=False)
@@ -1628,33 +1661,9 @@ def _lmm_panel_reliability(
     if bootstrap_type == 'parametric' and n_boot:
         bootstrap_variances = _parametric_lmm_bootstrap(ratings, components, n_boot, rng)
     else:
-        rater_groups = [group for _, group in ratings.groupby('rater_id', sort=False)]
-        bootstrap_variances = []
-        for _ in range(n_boot):
-            sampled_groups = rng.integers(len(rater_groups), size=len(rater_groups))
-            bootstrap_ratings = pd.concat(
-                [
-                    rater_groups[group_index].assign(rater_id=bootstrap_id)
-                    for bootstrap_id, group_index in enumerate(sampled_groups)
-                ],
-                ignore_index=True,
-            )
-            try:
-                bootstrap_components = _fit_lmm_variance_components(
-                    bootstrap_ratings, f'{panel_name} bootstrap'
-                )
-            except (RuntimeError, ValueError, np.linalg.LinAlgError):
-                continue
-            bootstrap_variances.append([
-                bootstrap_components['sigma2_speaker'],
-                bootstrap_components['sigma2_rater'],
-                bootstrap_components['sigma2_error'],
-            ])
-        if n_boot and len(bootstrap_variances) < n_boot:
-            warnings.warn(
-                f'{panel_name}: {n_boot - len(bootstrap_variances)} of {n_boot} '
-                'cluster bootstrap fits failed', RuntimeWarning
-            )
+        bootstrap_variances = _cluster_lmm_bootstrap(
+            ratings, components, n_boot, rng
+        )
     for bootstrap_speaker, bootstrap_rater, bootstrap_error in bootstrap_variances:
         bootstrap_other = bootstrap_rater + bootstrap_error
         for panel_size in panel_sizes:
