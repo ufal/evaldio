@@ -1552,9 +1552,8 @@ def _fit_lmm_variance_components(ratings, panel_name):
     }
 
 
-def _cluster_lmm_bootstrap(ratings, components, n_boot, rng):
+def _cluster_lmm_bootstrap(ratings, n_boot, rng):
     """Resample complete rater clusters and refit the LMM variance components."""
-    del components
     rater_groups = [group for _, group in ratings.groupby('rater_id', sort=False)]
     bootstrap_variances = []
     for _ in range(n_boot):
@@ -1662,7 +1661,7 @@ def _lmm_panel_reliability(
         bootstrap_variances = _parametric_lmm_bootstrap(ratings, components, n_boot, rng)
     else:
         bootstrap_variances = _cluster_lmm_bootstrap(
-            ratings, components, n_boot, rng
+            ratings, n_boot, rng
         )
     for bootstrap_speaker, bootstrap_rater, bootstrap_error in bootstrap_variances:
         bootstrap_other = bootstrap_rater + bootstrap_error
