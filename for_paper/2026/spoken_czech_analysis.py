@@ -1,6 +1,7 @@
 from itertools import combinations
 from pathlib import Path
 import re
+import sys
 import warnings
 
 import numpy as np
@@ -1512,6 +1513,8 @@ def _fit_lmm_variance_components(ratings, panel_name):
     )
     data['rater_code'], _ = pd.factorize(data['rater_id'], sort=False)
 
+    print(f'Fitting REML mixed model for {panel_name}...', file=sys.stderr)
+    print(data.head(n=10), file=sys.stderr)
     model = smf.mixedlm(
         'score ~ 1',
         data,
@@ -1524,6 +1527,7 @@ def _fit_lmm_variance_components(ratings, panel_name):
     )
     result = None
     fit_errors = []
+    # for optimizer in ('cg'):
     for optimizer in ('lbfgs', 'powell'):
         try:
             candidate = model.fit(reml=True, method=optimizer, disp=False)
@@ -1547,6 +1551,7 @@ def _fit_lmm_variance_components(ratings, panel_name):
         random_effects[f'speaker[C(recording_code)[{index}]]']
         for index in range(len(recording_levels))
     ], dtype=float)
+    print(f'sigma2_speaker={variance_components["speaker"]:.4f}, sigma2_rater={variance_components["rater"]:.4f}', file=sys.stderr)
     return {
         'intercept': float(result.fe_params.iloc[0]),
         'speaker_effects': speaker_effects,
