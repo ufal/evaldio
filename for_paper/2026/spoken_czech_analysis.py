@@ -2443,6 +2443,223 @@ def expert_criterion_summary(df_expert_ratings, df_student_ratings=None, output_
     return df_summary
 
 
+def expert_criteria_icc_comparison(
+    df_expert_ratings,
+    output_dir=Path('outputs'),
+    panel_sizes=(1, 2, 3, 4, 5),
+    delta_tolerance=0.01,
+):
+    """Compare one-way and two-way REML ICC projections for each expert criterion."""
+    import statsmodels.formula.api as smf
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    panel_sizes = tuple(panel_sizes)
+    if not panel_sizes or any(
+        not isinstance(size, (int, np.integer)) or size < 1 for size in panel_sizes
+    ):
+        raise ValueError('Panel sizes must be positive integers')
+
+    def fit_variance_model(data, variance_components, methods):
+        model = smf.mixedlm(
+            'score ~ 1',
+            data,
+            groups=np.ones(len(data)),
+            re_formula='0',
+            vc_formula=variance_components,
+        )
+        errors = []
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            for method in methods:
+                try:
+                    result = model.fit(reml=True, method=method, disp=False)
+                    variances = np.asarray(result.vcomp, dtype=float)
+                    if (
+                        result.converged
+                        and np.isfinite(variances).all()
+                        and np.isfinite(result.scale)
+                    ):
+                        return result, method, None
+                    errors.append(f'{method} did not converge to finite estimates')
+                except Exception as error:
+                    errors.append(f'{method}: {error}')
+        return None, None, '; '.join(errors)
+
+    comparison_rows = []
+    variance_rows = []
+    for criterion in EXPERT_CRITERIA:
+        data = df_expert_ratings[
+            ['Recording_Key', 'expert id', criterion]
+        ].rename(columns={
+            'Recording_Key': 'recording_id',
+            'expert id': 'rater_id',
+            criterion: 'score',
+        }).copy()
+        data['score'] = pd.to_numeric(data['score'], errors='coerce')
+        data = data.dropna(subset=['recording_id', 'rater_id', 'score'])
+        data = data[np.isfinite(data['score'].to_numpy(dtype=float))]
+        status = 'fitted'
+        one_way_method = two_way_method = None
+        one_way = two_way = None
+        if data['score'].nunique() < 2:
+            status = 'constant scores; ICC undefined'
+        elif data['recording_id'].nunique() < 2 or data['rater_id'].nunique() < 2:
+            status = 'insufficient speakers or raters'
+        else:
+            data['speaker_code'], _ = pd.factorize(data['recording_id'], sort=False)
+            data['rater_code'], _ = pd.factorize(data['rater_id'], sort=False)
+            one_way, one_way_method, one_way_error = fit_variance_model(
+                data,
+                {'speaker': '0 + C(speaker_code)'},
+                ('lbfgs', 'powell', 'cg'),
+            )
+            two_way, two_way_method, two_way_error = fit_variance_model(
+                data,
+                {
+                    'speaker': '0 + C(speaker_code)',
+                    'rater': '0 + C(rater_code)',
+                },
+                ('powell', 'cg'),
+            )
+            if one_way is None or two_way is None:
+                status = '; '.join(
+                    message for message in (
+                        f'one-way failed: {one_way_error}' if one_way is None else None,
+                        f'two-way failed: {two_way_error}' if two_way is None else None,
+                    ) if message
+                )
+
+        one_way_variances = {}
+        two_way_variances = {}
+        if one_way is not None:
+            one_way_variances = dict(zip(
+                one_way.model.exog_vc.names, np.asarray(one_way.vcomp, dtype=float)
+            ))
+        if two_way is not None:
+            two_way_variances = dict(zip(
+                two_way.model.exog_vc.names, np.asarray(two_way.vcomp, dtype=float)
+            ))
+        speaker_var_1 = one_way_variances.get('speaker', np.nan)
+        residual_var_1 = float(one_way.scale) if one_way is not None else np.nan
+        speaker_var_2 = two_way_variances.get('speaker', np.nan)
+        rater_var_2 = two_way_variances.get('rater', np.nan)
+        residual_var_2 = float(two_way.scale) if two_way is not None else np.nan
+        variance_rows.append({
+            'Criterion': criterion,
+            'Speaker variance ICC1': speaker_var_1,
+            'Residual variance ICC1': residual_var_1,
+            'Speaker variance ICC2': speaker_var_2,
+            'Rater variance ICC2': rater_var_2,
+            'Residual variance ICC2': residual_var_2,
+            'ICC1 optimizer': one_way_method or '',
+            'ICC2 optimizer': two_way_method or '',
+            'Fit status': status,
+        })
+
+        for panel_size in panel_sizes:
+            denominator_1 = (
+                speaker_var_1 + residual_var_1 / panel_size
+                if np.isfinite(speaker_var_1) and np.isfinite(residual_var_1)
+                else np.nan
+            )
+            denominator_2 = (
+                speaker_var_2 + (rater_var_2 + residual_var_2) / panel_size
+                if all(np.isfinite(value) for value in (
+                    speaker_var_2, rater_var_2, residual_var_2
+                ))
+                else np.nan
+            )
+            icc_1 = speaker_var_1 / denominator_1 if denominator_1 > 0 else np.nan
+            icc_2 = speaker_var_2 / denominator_2 if denominator_2 > 0 else np.nan
+            delta = icc_2 - icc_1
+            relative_difference = (
+                delta / icc_1 * 100
+                if np.isfinite(delta) and np.isfinite(icc_1) and icc_1 != 0
+                else np.nan
+            )
+            comparison_rows.append({
+                'Criterion': criterion,
+                'Panel Size (k)': panel_size,
+                'ICC(1,k)': icc_1,
+                'ICC(2,k)': icc_2,
+                'Absolute Delta': delta,
+                'Relative Difference (%)': relative_difference,
+            })
+
+    df_comparison = pd.DataFrame(comparison_rows)
+    df_variances = pd.DataFrame(variance_rows)
+    df_comparison.to_csv(
+        output_dir / 'expert_criteria_icc_oneway_vs_twoway.csv', index=False
+    )
+    print('Expert criteria one-way vs. two-way REML ICC projections:')
+    print(df_comparison.to_string(
+        index=False, float_format=lambda value: f'{value:.3f}'
+    ))
+    print('\nExpert criterion REML variance components and fit diagnostics:')
+    print(df_variances.to_string(
+        index=False, float_format=lambda value: f'{value:.4f}'
+    ))
+
+    max_abs_delta = df_comparison.groupby('Criterion')['Absolute Delta'].apply(
+        lambda values: values.abs().max()
+    )
+    negligible_delta = max_abs_delta[
+        max_abs_delta.le(delta_tolerance) & max_abs_delta.notna()
+    ].index.tolist()
+    print(
+        f'\nCriteria with max |ICC(2,k) - ICC(1,k)| ≤ {delta_tolerance:.3f}: '
+        f'{", ".join(negligible_delta) if negligible_delta else "none"}'
+    )
+
+    ncols = 4
+    nrows = int(np.ceil(len(EXPERT_CRITERIA) / ncols))
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(16, 3.8 * nrows), sharex=True, sharey=True
+    )
+    axes = np.asarray(axes).ravel()
+    for ax, criterion in zip(axes, EXPERT_CRITERIA):
+        subset = df_comparison[df_comparison['Criterion'].eq(criterion)]
+        suffix = ' †' if criterion in negligible_delta else ''
+        ax.plot(
+            subset['Panel Size (k)'], subset['ICC(1,k)'],
+            marker='o', color='#0072B2', label='One-way ICC(1,k)'
+        )
+        ax.plot(
+            subset['Panel Size (k)'], subset['ICC(2,k)'],
+            marker='s', color='#D55E00', label='Two-way ICC(2,k)'
+        )
+        ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1, label='ICC = 0.80')
+        ax.axhline(0.90, color='#009E73', linestyle=':', linewidth=1, label='ICC = 0.90')
+        ax.set_title(f'{criterion}{suffix}', fontsize=9)
+        ax.set_xticks(panel_sizes)
+        ax.set_ylim(-0.02, 1.02)
+        ax.grid(axis='y', alpha=0.2)
+    for ax in axes[len(EXPERT_CRITERIA):]:
+        ax.set_visible(False)
+    for ax in axes[::ncols]:
+        ax.set_ylabel('Projected panel reliability')
+    for ax in axes[-ncols:]:
+        if ax.get_visible():
+            ax.set_xlabel('Panel size (k)')
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='upper center', ncol=4, frameon=False)
+    fig.suptitle(
+        'Expert Criteria: One-Way vs. Two-Way Random-Effects ICC by Panel Size\n'
+        f'† Maximum absolute difference ≤ {delta_tolerance:.2f}',
+        y=1.02,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    _save_figure(
+        fig,
+        output_dir / 'expert_criteria_icc_oneway_vs_twoway.pdf',
+        dpi=300,
+        bbox_inches='tight',
+    )
+    plt.close(fig)
+    return df_comparison, df_variances
+
+
 def expert_rater_and_agreement_analysis(
     df_expert_ratings, df_student_ratings=None, label_map=None, output_dir=Path('outputs')
 ):
