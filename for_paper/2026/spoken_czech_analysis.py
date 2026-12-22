@@ -3723,6 +3723,180 @@ def expert_outlier_detection(
     return df_outlier_summary, df_criterion_deviations, flagged_experts
 
 
+def _safe_criterion_icc(sub_df, criterion):
+    """Fit REML LMM ICC(2,1) and ICC(2,5) for a single rubric criterion; return (nan, nan) if degenerate."""
+    if sub_df[criterion].nunique() < 2:
+        return np.nan, np.nan
+    lmm_df = sub_df[['Recording_Key', 'expert id', criterion]].rename(
+        columns={'Recording_Key': 'recording_id', 'expert id': 'rater_id', criterion: 'score'}
+    )
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            comp = _fit_lmm_variance_components(lmm_df, criterion)
+        sp, ra, er = comp['sigma2_speaker'], comp['sigma2_rater'], comp['sigma2_error']
+        denom1 = sp + ra + er
+        denom5 = sp + (ra + er) / 5.0
+        icc21 = sp / denom1 if denom1 > 0 else np.nan
+        icc25 = sp / denom5 if denom5 > 0 else np.nan
+        return float(icc21), float(icc25)
+    except Exception:
+        return np.nan, np.nan
+
+
+def expert_criterion_loo_analysis(df_expert_ratings, output_dir=Path('outputs')):
+    """Compute 14-criterion leave-one-expert-out sensitivity for alpha_ord and REML LMM ICC(2,1)."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    expert_ids = sorted(int(e) for e in df_expert_ratings['expert id'].unique())
+
+    summary_rows = []
+    alpha_delta_mat = pd.DataFrame(index=EXPERT_CRITERIA, columns=expert_ids, dtype=float)
+    icc_delta_mat = pd.DataFrame(index=EXPERT_CRITERIA, columns=expert_ids, dtype=float)
+    exact_mat = pd.DataFrame(index=EXPERT_CRITERIA, columns=expert_ids, dtype=float)
+
+    for criterion in EXPERT_CRITERIA:
+        mat_base = df_expert_ratings.pivot_table(
+            index='Recording_Key', columns='expert id', values=criterion
+        ).to_numpy(dtype=float)
+        base_alpha = krippendorff_alpha_ordinal(mat_base)
+        base_exact = pairwise_exact_agreement(mat_base)
+        base_icc21, base_icc25 = _safe_criterion_icc(df_expert_ratings, criterion)
+
+        d_alphas = {}
+        d_iccs = {}
+        exacts = {}
+        for eid in expert_ids:
+            sub = df_expert_ratings[df_expert_ratings['expert id'].ne(eid)]
+            mat_sub = sub.pivot_table(
+                index='Recording_Key', columns='expert id', values=criterion
+            ).to_numpy(dtype=float)
+            a_loo = krippendorff_alpha_ordinal(mat_sub)
+            e_loo = pairwise_exact_agreement(mat_sub)
+            icc_loo, _ = _safe_criterion_icc(sub, criterion)
+
+            da = float(a_loo - base_alpha) if (np.isfinite(a_loo) and np.isfinite(base_alpha)) else np.nan
+            di = float(icc_loo - base_icc21) if (np.isfinite(icc_loo) and np.isfinite(base_icc21)) else np.nan
+            d_alphas[eid] = da
+            d_iccs[eid] = di
+            exacts[eid] = float(e_loo) if np.isfinite(e_loo) else np.nan
+            alpha_delta_mat.loc[criterion, eid] = da
+            icc_delta_mat.loc[criterion, eid] = di
+            exact_mat.loc[criterion, eid] = exacts[eid]
+
+        finite_da = [(eid, val) for eid, val in d_alphas.items() if np.isfinite(val)]
+        finite_di = [(eid, val) for eid, val in d_iccs.items() if np.isfinite(val)]
+        if finite_da:
+            finite_da_sorted = sorted(finite_da, key=lambda kv: kv[1], reverse=True)
+            top_a_eid, max_d_alpha = finite_da_sorted[0]
+            second_d_alpha = finite_da_sorted[1][1] if len(finite_da_sorted) > 1 else np.nan
+        else:
+            top_a_eid, max_d_alpha, second_d_alpha = None, np.nan, np.nan
+
+        if finite_di:
+            finite_di_sorted = sorted(finite_di, key=lambda kv: kv[1], reverse=True)
+            top_i_eid, max_d_icc = finite_di_sorted[0]
+            second_d_icc = finite_di_sorted[1][1] if len(finite_di_sorted) > 1 else np.nan
+        else:
+            top_i_eid, max_d_icc, second_d_icc = None, np.nan, np.nan
+
+        # Check if any LOO panel collapses variance to 100% unanimous agreement (e.g. Global: Cohesion excl E1)
+        collapsed_eids = [
+            eid for eid in expert_ids
+            if not np.isfinite(d_alphas[eid]) and np.isfinite(exacts[eid]) and exacts[eid] >= 0.9999
+        ]
+        max_alpha_after = (base_alpha + max_d_alpha) if (np.isfinite(base_alpha) and np.isfinite(max_d_alpha)) else np.nan
+
+        if np.isfinite(base_exact) and base_exact >= 0.9999:
+            pattern = 'Ceiling / 100% agree (base)'
+        elif collapsed_eids:
+            pattern = f'Single-rater artifact (E{collapsed_eids[0]} -> 100% agree)'
+        elif (
+            np.isfinite(max_alpha_after) and max_alpha_after >= 0.60
+            and np.isfinite(max_d_alpha) and np.isfinite(second_d_alpha)
+            and max_d_alpha >= 0.08 and (max_d_alpha - second_d_alpha) >= 0.05
+        ):
+            pattern = 'Single-rater artifact'
+        elif (
+            np.isfinite(max_d_alpha) and max_d_alpha >= 0.10
+            and np.isfinite(max_alpha_after) and max_alpha_after < 0.50
+        ):
+            pattern = 'Low baseline (multi-rater; top gain still <0.50)'
+        elif not np.isfinite(base_alpha) or base_alpha >= 0.70:
+            pattern = 'High baseline / ceiling'
+        else:
+            pattern = 'Diffuse disagreement'
+
+        summary_rows.append({
+            'Criterion': criterion,
+            'Scale': f'0–{EXPERT_CRITERION_MAX[criterion]}',
+            'Baseline alpha_ord': base_alpha,
+            'Baseline ICC(2,1)': base_icc21,
+            'Baseline exact': base_exact,
+            'Exact (excl E1)': exacts.get(1, np.nan),
+            'Delta alpha (excl E1)': d_alphas.get(1, np.nan),
+            'Delta alpha (excl E4)': d_alphas.get(4, np.nan),
+            'Max LOO Delta alpha': max_d_alpha,
+            'Top-gain Expert (alpha)': f'E{top_a_eid}' if top_a_eid is not None else 'NaN',
+            'Delta ICC(2,1) (excl E1)': d_iccs.get(1, np.nan),
+            'Delta ICC(2,1) (excl E4)': d_iccs.get(4, np.nan),
+            'Max LOO Delta ICC(2,1)': max_d_icc,
+            'Top-gain Expert (ICC)': f'E{top_i_eid}' if top_i_eid is not None else 'NaN',
+            'Pattern': pattern,
+        })
+
+    df_crit_loo_summary = pd.DataFrame(summary_rows)
+    df_crit_loo_summary.attrs['alpha_delta_matrix'] = alpha_delta_mat
+    df_crit_loo_summary.attrs['icc_delta_matrix'] = icc_delta_mat
+    df_crit_loo_summary.attrs['exact_agreement_matrix'] = exact_mat
+
+    print('\nLeave-One-Expert-Out Sensitivity Across All 14 Analytic Criteria (Ordinal alpha & REML LMM ICC(2,1)):')
+    display_cols = [
+        'Criterion', 'Scale', 'Baseline alpha_ord', 'Baseline ICC(2,1)', 'Exact (excl E1)',
+        'Delta alpha (excl E1)', 'Delta alpha (excl E4)', 'Max LOO Delta alpha', 'Top-gain Expert (alpha)',
+        'Delta ICC(2,1) (excl E1)', 'Delta ICC(2,1) (excl E4)', 'Max LOO Delta ICC(2,1)', 'Top-gain Expert (ICC)',
+        'Pattern',
+    ]
+    print(df_crit_loo_summary[display_cols].to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 6.8), sharey=True)
+    x_labels = [f'E{eid}' for eid in expert_ids]
+    cmap = plt.get_cmap('RdBu_r').copy()
+    cmap.set_bad('#EAEAEA')
+
+    for ax, mat_df, title in [
+        (ax1, alpha_delta_mat, 'LOO Δ Krippendorff α_ord (gray = 0 variance)'),
+        (ax2, icc_delta_mat, 'LOO Δ REML LMM ICC(2,1) (gray = degenerate/0 var)'),
+    ]:
+        arr = mat_df.to_numpy(dtype=float)
+        im = ax.imshow(arr, vmin=-0.20, vmax=0.20, cmap=cmap, aspect='auto')
+        ax.set_xticks(range(len(expert_ids)), x_labels, fontsize=9)
+        ax.set_xlabel('Excluded expert')
+        ax.set_title(title, fontsize=11)
+        for r_idx, crit in enumerate(EXPERT_CRITERIA):
+            for c_idx, eid in enumerate(expert_ids):
+                val = arr[r_idx, c_idx]
+                if np.isfinite(val):
+                    txt_col = 'white' if abs(val) > 0.12 else 'black'
+                    ax.text(c_idx, r_idx, f'{val:+.2f}'.replace('+0.00', '0.00').replace('-0.00', '0.00'),
+                            ha='center', va='center', fontsize=7.2, color=txt_col)
+                else:
+                    ex_v = exact_mat.loc[crit, eid]
+                    lbl = '100%' if (np.isfinite(ex_v) and ex_v >= 0.9999) else 'NaN'
+                    ax.text(c_idx, r_idx, lbl, ha='center', va='center', fontsize=7.0, fontweight='bold', color='#444444')
+        fig.colorbar(im, ax=ax, shrink=0.88, pad=0.02)
+
+    ax1.set_yticks(range(len(EXPERT_CRITERIA)), EXPERT_CRITERIA, fontsize=9)
+    fig.suptitle(
+        '14-Criterion Leave-One-Expert-Out Sensitivity: Isolated Artifact (Cohesion) vs. Diffuse Disagreement (Pronunciation)',
+        y=1.01, fontsize=12
+    )
+    fig.tight_layout()
+    _save_figure(fig, output_dir / 'fig_expert_criterion_loo.pdf', dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return df_crit_loo_summary, alpha_delta_mat, icc_delta_mat
+
+
 DEFAULT_EXTENDED_CONNECTORS = {
     'a', 'ale', 'protože', 'jako', 'pak', 'například',
     'nebo', 'i', 'ani', 'když', 'že', 'aby', 'kdyby', 'potom', 'tak', 'takže',
@@ -3732,14 +3906,414 @@ DEFAULT_EXTENDED_CONNECTORS = {
     'jestli', 'pokud', 'avšak', 'nicméně', 'tudíž', 'dále', 'mezitím',
 }
 RUBRIC_CORE_CONNECTORS = {'a', 'ale', 'protože', 'jako', 'pak', 'například'}
+UDPIPE_BIN = Path('/net/projects/udpipe/bin/udpipe-latest')
+UDPIPE_MODEL = Path('/net/projects/udpipe/models/udpipe-ud-2.5-191206/czech-pdt-ud-2.5-191206.udpipe')
+
+
+def load_czedlex_lexicon(tsv_candidates=None, custom_connectors=None):
+    """Load the CzeDLex 1.1 Dev word lexicon (punctuation and #neg excluded) into matching structures."""
+    tsv_candidates = tsv_candidates or [
+        Path('czedlex_1_1_words.tsv'),
+        Path('for_paper/2026/czedlex_1_1_words.tsv'),
+        Path(__file__).resolve().parent / 'czedlex_1_1_words.tsv',
+    ]
+    tsv_path = next((Path(p) for p in tsv_candidates if Path(p).exists()), None)
+    if tsv_path is None:
+        raise FileNotFoundError('Could not find czedlex_1_1_words.tsv')
+
+    df_lex = pd.read_csv(tsv_path, sep='\t', dtype=str).fillna('')
+    if custom_connectors is not None:
+        if isinstance(custom_connectors, (str, Path)) and Path(custom_connectors).exists():
+            extras = [
+                line.strip().lower()
+                for line in Path(custom_connectors).read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.strip().startswith('#')
+            ]
+        elif not isinstance(custom_connectors, (str, Path)):
+            extras = [str(x).strip().lower() for x in custom_connectors if str(x).strip()]
+        else:
+            extras = []
+        existing = set(df_lex['entry'].str.lower())
+        extra_rows = [
+            {'entry': e, 'category': 'primary', 'structure': 'multi' if ' ' in e else 'single', 'en_gloss': 'custom'}
+            for e in extras if any(ch.isalpha() for ch in e) and e not in existing
+        ]
+        if extra_rows:
+            df_lex = pd.concat([df_lex, pd.DataFrame(extra_rows)], ignore_index=True)
+
+    def _build_index(sub_df):
+        multi = []
+        correlative = []
+        single = {}
+        for row in sub_df.itertuples(index=False):
+            entry = row.entry.strip().lower()
+            if row.structure == 'multi':
+                parts = tuple(t.strip('.,;:!?') for t in re.split(r'\s+', entry) if t.strip('.,;:!?'))
+                if parts:
+                    multi.append((entry, parts))
+            elif row.structure == 'correlative':
+                halves = [h.strip() for h in entry.split('~')]
+                if len(halves) == 2:
+                    correlative.append((entry, halves[0].rstrip('.'), halves[1].rstrip('.')))
+            else:
+                norm = entry.rstrip('.')
+                single[entry] = entry
+                single[norm] = entry
+        multi.sort(key=lambda item: len(item[1]), reverse=True)
+        return {'multi': multi, 'correlative': correlative, 'single': single}
+
+    primary_df = df_lex[df_lex['category'].eq('primary')]
+    return {
+        'df': df_lex,
+        'path': tsv_path,
+        'primary': _build_index(primary_df),
+        'all': _build_index(df_lex),
+        'secondary_entries': set(df_lex.loc[df_lex['category'].eq('secondary'), 'entry'].str.lower()),
+    }
+
+
+def _match_czedlex_utterance(utt_tokens, index_dict):
+    """Extract canonical CzeDLex matches (multi -> correlative -> single) on one utterance's non-punct tokens."""
+    n = len(utt_tokens)
+    consumed = [False] * n
+    matched = []
+
+    def _tok_matches(tok_tuple, target):
+        surf, lem, _ = tok_tuple
+        return surf == target or lem == target or surf.rstrip('.') == target or lem.rstrip('.') == target
+
+    # 1. Multi-word contiguous expressions (longest first)
+    for canonical, parts in index_dict['multi']:
+        m_len = len(parts)
+        if n < m_len:
+            continue
+        i = 0
+        while i <= n - m_len:
+            if not any(consumed[i:i + m_len]) and all(
+                _tok_matches(utt_tokens[i + j], parts[j]) for j in range(m_len)
+            ):
+                for j in range(m_len):
+                    consumed[i + j] = True
+                matched.append(canonical)
+                i += m_len
+            else:
+                i += 1
+
+    # 2. Correlative pairs (e.g. 'buď ~ nebo') within utterance
+    for canonical, left_tok, right_tok in index_dict['correlative']:
+        idx = 0
+        while idx < n:
+            if consumed[idx] or not _tok_matches(utt_tokens[idx], left_tok):
+                idx += 1
+                continue
+            partner = next(
+                (j for j in range(idx + 1, n) if not consumed[j] and _tok_matches(utt_tokens[j], right_tok)),
+                None,
+            )
+            if partner is not None:
+                consumed[idx] = True
+                consumed[partner] = True
+                matched.append(canonical)
+                idx = partner + 1
+            else:
+                idx += 1
+
+    # 3. Single-word entries (lemma-first; block PROPN false positives & DET 'to' -> 'ten')
+    single_map = index_dict['single']
+    for idx, (surf, lem, upos) in enumerate(utt_tokens):
+        if consumed[idx] or upos == 'PROPN':
+            continue
+        keys = (lem, lem.rstrip('.'))
+        if upos in {'CCONJ', 'SCONJ'}:
+            keys = keys + (surf, surf.rstrip('.'))
+        cand_key = next((k for k in keys if k in single_map), None)
+        if cand_key is not None:
+            matched.append(single_map[cand_key])
+    return matched
+
+
+def _entropy_stats(counter):
+    """Return (unique_types, Shannon entropy H in bits, perplexity 2^H, Pielou evenness, 'a' share %)."""
+    total = sum(counter.values())
+    if total == 0:
+        return 0, 0.0, 1.0, 0.0, 0.0
+    probs = np.array([cnt / total for cnt in counter.values()], dtype=float)
+    entropy = float(-np.sum(probs * np.log2(probs)))
+    perplexity = float(2.0 ** entropy)
+    k = len(counter)
+    evenness = float(entropy / np.log2(k)) if k > 1 else 0.0
+    a_share = float(100.0 * counter.get('a', 0) / total)
+    return k, entropy, perplexity, evenness, a_share
+
+
+def _compute_token_metrics(utterances_tokens, lex_bundle):
+    """Compute CzeDLex Primary, CzeDLex All, Rubric Core, and UD conjunction metrics on a token stream."""
+    from collections import Counter
+
+    cand_words = 0
+    core_cnt = 0
+    ud_conj_cnt = 0
+    prim_counter = Counter()
+    all_counter = Counter()
+    sec_counter = Counter()
+    secondary_set = lex_bundle['secondary_entries']
+
+    for utt in utterances_tokens:
+        for _, lem, upos in utt:
+            cand_words += 1
+            if lem in RUBRIC_CORE_CONNECTORS:
+                core_cnt += 1
+            if upos in {'CCONJ', 'SCONJ'}:
+                ud_conj_cnt += 1
+        prim_matches = _match_czedlex_utterance(utt, lex_bundle['primary'])
+        all_matches = _match_czedlex_utterance(utt, lex_bundle['all'])
+        prim_counter.update(prim_matches)
+        all_counter.update(all_matches)
+        for item in all_matches:
+            if item in secondary_set:
+                sec_counter[item] += 1
+
+    prim_cnt = sum(prim_counter.values())
+    all_cnt = sum(all_counter.values())
+    p_uniq, p_ent, p_perp, p_even, p_a_share = _entropy_stats(prim_counter)
+    a_uniq, a_ent, a_perp, _, _ = _entropy_stats(all_counter)
+    denom = cand_words if cand_words > 0 else np.nan
+    return {
+        'Cand_words': cand_words,
+        'Prim_cnt': prim_cnt,
+        'Prim_per_100w': 100.0 * prim_cnt / denom,
+        'Prim_unique': p_uniq,
+        'Prim_entropy': p_ent,
+        'Prim_perplexity': p_perp,
+        'Prim_evenness': p_even,
+        'A_share_pct': p_a_share,
+        'All_cnt': all_cnt,
+        'All_per_100w': 100.0 * all_cnt / denom,
+        'All_unique': a_uniq,
+        'All_entropy': a_ent,
+        'All_perplexity': a_perp,
+        'Core_cnt': core_cnt,
+        'Core_per_100w': 100.0 * core_cnt / denom,
+        'UD_conj_cnt': ud_conj_cnt,
+        'UD_per_100w': 100.0 * ud_conj_cnt / denom,
+        'Prim_counter': prim_counter,
+        'All_counter': all_counter,
+        'Sec_counter': sec_counter,
+    }
+
+
+def _parse_teitok_utterances(xml_path):
+    """Extract per-utterance [(surface_lower, lemma_lower, upos)] for candidate speech from TEITOK XML."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(xml_path).getroot()
+    utts = []
+    for u in root.findall('.//u'):
+        if not u.attrib.get('who', '').startswith('CAND'):
+            continue
+        toks = []
+        for tok in u.findall('.//tok'):
+            upos = tok.attrib.get('upos', '')
+            surface = (tok.text or '').strip()
+            lemma = (tok.attrib.get('lemma') or surface).strip().lower()
+            if upos == 'PUNCT' or not surface or not any(ch.isalpha() for ch in surface):
+                continue
+            toks.append((surface.lower(), lemma, upos))
+        if toks:
+            utts.append(toks)
+    return utts
+
+
+def _load_manual_a2_utterances(output_dir):
+    """Load and UDPipe-tag candidate utterances from A2 manual.before_review transcripts (with disk cache)."""
+    import json
+    import subprocess
+
+    manual_dirs = [
+        Path('/lnet/work/projects/evaldio/tmp/data_preparation/UJOP/CCE-A2_2024_01_26/01.auto_transcript/manual.before_review'),
+        Path('/lnet/work/projects/evaldio/tmp/data_preparation/UJOP/CCE-A2_2024_04_24/01.auto_transcript/manual.before_review'),
+    ]
+    txt_files = []
+    for d in manual_dirs:
+        if d.exists():
+            txt_files.extend(sorted(d.glob('*.simple.txt')))
+    if not txt_files:
+        return []
+
+    cache_candidates = [
+        Path(output_dir) / 'udpipe_a2_manual_cache.json',
+        Path('outputs/udpipe_a2_manual_cache.json'),
+        Path('for_paper/2026/outputs/udpipe_a2_manual_cache.json'),
+    ]
+    cache_write_path = Path(output_dir) / 'udpipe_a2_manual_cache.json'
+    cache = {}
+    for cp in cache_candidates:
+        if cp.exists():
+            try:
+                cache = json.loads(cp.read_text(encoding='utf-8'))
+                break
+            except Exception:
+                cache = {}
+
+    records = []
+    to_parse_texts = []
+    to_parse_meta = []  # (rec_idx, cache_key)
+    for fpath in txt_files:
+        m = re.match(r'^(A2ML_\d{6}_\d{2})(?:_(01|02))?-([A-Z]{2})-.*\.simple\.txt$', fpath.name)
+        if not m:
+            continue
+        rec_key = recording_key(m.group(1))
+        part = f'part{m.group(2)}' if m.group(2) else 'full'
+        annotator = m.group(3)
+        st = fpath.stat()
+        cache_key = f'{fpath.name}:{int(st.st_mtime)}:{st.st_size}'
+
+        rec_entry = {
+            'Recording_Key': rec_key,
+            'Part': part,
+            'Annotator': annotator,
+            'File': fpath.name,
+            'Utterances': None,
+        }
+        rec_idx = len(records)
+        records.append(rec_entry)
+
+        if cache_key in cache:
+            rec_entry['Utterances'] = [[tuple(tok) for tok in utt] for utt in cache[cache_key]]
+            continue
+
+        utt_texts = []
+        for line in fpath.read_text(encoding='utf-8', errors='replace').splitlines():
+            if not line.startswith('CAND'):
+                continue
+            _, body = line.split(':', 1)
+            body = re.sub(r'\*+', ' ', body)
+            body = re.sub(r'\s+', ' ', body).strip()
+            if body and any(ch.isalpha() for ch in body):
+                utt_texts.append(body)
+
+        if not utt_texts:
+            rec_entry['Utterances'] = []
+            cache[cache_key] = []
+        else:
+            to_parse_meta.append((rec_idx, cache_key, len(utt_texts)))
+            to_parse_texts.extend(utt_texts)
+
+    if to_parse_texts:
+        if not UDPIPE_BIN.exists() or not UDPIPE_MODEL.exists():
+            raise FileNotFoundError(f'UDPipe binary or model missing: {UDPIPE_BIN}, {UDPIPE_MODEL}')
+        payload = '\n\n'.join(to_parse_texts) + '\n'
+        proc = subprocess.run(
+            [str(UDPIPE_BIN), '--tokenize', '--tag', str(UDPIPE_MODEL)],
+            input=payload,
+            text=True,
+            encoding='utf-8',
+            capture_output=True,
+            check=True,
+        )
+        # Split CoNLL-U output by '# newpar' paragraphs (1 paragraph == 1 utterance)
+        parsed_utts = []
+        cur_toks = None
+        for line in proc.stdout.splitlines():
+            if line.startswith('# newpar'):
+                if cur_toks is not None:
+                    parsed_utts.append(cur_toks)
+                cur_toks = []
+            elif line and not line.startswith('#'):
+                cols = line.split('\t')
+                if len(cols) >= 4 and '-' not in cols[0] and '.' not in cols[0]:
+                    surface = cols[1].strip()
+                    lemma = cols[2].strip().lower()
+                    upos = cols[3].strip()
+                    if upos != 'PUNCT' and any(ch.isalpha() for ch in surface):
+                        cur_toks.append((surface.lower(), lemma, upos))
+        if cur_toks is not None:
+            parsed_utts.append(cur_toks)
+
+        if len(parsed_utts) != len(to_parse_texts):
+            raise RuntimeError(
+                f'UDPipe paragraph count mismatch: sent {len(to_parse_texts)}, got {len(parsed_utts)}'
+            )
+        offset = 0
+        for rec_idx, cache_key, count in to_parse_meta:
+            utts_slice = parsed_utts[offset:offset + count]
+            offset += count
+            records[rec_idx]['Utterances'] = utts_slice
+            cache[cache_key] = utts_slice
+
+        cache_write_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_write_path.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
+
+    return records
+
+
+def _load_a2_etalon_scores():
+    """Load official ÚJOP A2 etalon percentages and pass/fail results by Recording_Key."""
+    import json
+
+    scores = {}
+    for d in sorted(Path('/lnet/work/projects/evaldio/tmp/data_preparation/UJOP').glob('CCE-A2_*/20.extract_labels')):
+        for jf in sorted(d.glob('*.json')):
+            txt = jf.read_text(encoding='utf-8').replace('NaN', 'null')
+            obj = json.loads(txt)
+            rk = recording_key(obj.get('exam_id', jf.name))
+            avg = obj.get('avg', {})
+            if rk and avg.get('etalon_perc') is not None:
+                scores[rk] = {
+                    'Official_Score_Pct': float(avg['etalon_perc']) * 100.0,
+                    'Pass': avg.get('result'),
+                }
+    return scores
+
+
+def _aggregate_recording_units(units_by_rec, lex_bundle):
+    """Aggregate metric dicts per recording, handling multi-annotator pairs without double counting."""
+    from collections import Counter
+
+    rows = []
+    metric_keys = [
+        'Cand_words', 'Prim_cnt', 'Prim_per_100w', 'Prim_unique', 'Prim_entropy',
+        'Prim_perplexity', 'Prim_evenness', 'A_share_pct',
+        'All_cnt', 'All_per_100w', 'All_unique', 'All_entropy', 'All_perplexity',
+        'Core_cnt', 'Core_per_100w', 'UD_conj_cnt', 'UD_per_100w',
+    ]
+    for rk, unit_metrics in sorted(units_by_rec.items()):
+        if not unit_metrics:
+            continue
+        prim_all = Counter()
+        sec_all = Counter()
+        for um in unit_metrics:
+            prim_all.update(um['Prim_counter'])
+            sec_all.update(um['Sec_counter'])
+        top_str = ', '.join(f'{w}({c})' for w, c in prim_all.most_common(5))
+        sec_str = ', '.join(f'{w}({c})' for w, c in sec_all.most_common(4))
+        row = {
+            'Recording_Key': rk,
+            'N annot': int(unit_metrics[0].get('n_annot', len(unit_metrics))),
+            'Has T1': bool(unit_metrics[0].get('has_t1', False)),
+            'Has T23': bool(unit_metrics[0].get('has_t23', False)),
+            'Top connectors': top_str,
+            'Top secondary': sec_str,
+        }
+        for mk in metric_keys:
+            row[mk] = float(np.mean([um[mk] for um in unit_metrics]))
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def cohesion_connector_analysis(
     df_expert_ratings, df_student_ratings=None, label_map=None,
     transcript_dir=None, custom_connectors=None, output_dir=Path('outputs')
 ):
-    """Quantify candidate connector frequencies in UDPipe-parsed A2 transcripts vs. expert Cohesion ratings."""
-    import xml.etree.ElementTree as ET
+    """Quantify CzeDLex connector density, entropy/perplexity, and discourse clusters across Task 2 and All Tasks."""
+    from collections import Counter
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+    from sklearn.preprocessing import StandardScaler
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lex_bundle = load_czedlex_lexicon(custom_connectors=custom_connectors)
 
     candidate_dirs = [Path(transcript_dir)] if transcript_dir else [
         Path('/lnet/work/projects/evaldio/tmp/data_preparation/70.releasing/pool/release_A2_202410'),
@@ -3749,24 +4323,13 @@ def cohesion_connector_analysis(
         print('Transcript directory for cohesion connector analysis was not found; skipping.')
         return None, None
 
-    extra_connectors = set()
-    if custom_connectors is not None:
-        if isinstance(custom_connectors, (str, Path)) and Path(custom_connectors).exists():
-            extra_connectors = {
-                line.strip().lower()
-                for line in Path(custom_connectors).read_text(encoding='utf-8').splitlines()
-                if line.strip() and not line.strip().startswith('#')
-            }
-        elif not isinstance(custom_connectors, (str, Path)):
-            extra_connectors = {str(item).strip().lower() for item in custom_connectors if str(item).strip()}
-    extended_lemmas = DEFAULT_EXTENDED_CONNECTORS | extra_connectors
-
     parsed_files = sorted(resolved_dir.glob('*.xml.parsed'))
     if not parsed_files:
         print(f'No *.xml.parsed files found in {resolved_dir}; skipping cohesion analysis.')
         return None, None
 
-    file_records = []
+    # 1. Load gold UDPipe-parsed release_A2_202410 XMLs (Tasks 2 & 3)
+    rel_utts = {}  # (Recording_Key, Annotator, Exercise) -> list of utterances
     for fpath in parsed_files:
         rec_key = recording_key(fpath.name)
         if not rec_key:
@@ -3774,92 +4337,146 @@ def cohesion_connector_analysis(
         m = re.match(r'^([A-Za-z0-9_]+)-([A-Z]{2})-from_.*-(exer\d+)\.xml\.parsed$', fpath.name)
         annotator = m.group(2) if m else 'UNK'
         exercise = m.group(3) if m else 'exer'
-        tree = ET.parse(fpath)
-        root = tree.getroot()
+        utts = _parse_teitok_utterances(fpath)
+        rel_utts.setdefault((rec_key, annotator), {})[exercise] = utts
 
-        cand_words = 0
-        core_cnt = 0
-        ud_conj_cnt = 0
-        ext_cnt = 0
-        ext_lemmas_found = []
-        for u in root.findall('.//u'):
-            if not u.attrib.get('who', '').startswith('CAND'):
-                continue
-            for tok in u.findall('.//tok'):
-                upos = tok.attrib.get('upos', '')
-                lemma = (tok.attrib.get('lemma') or tok.text or '').strip().lower()
-                surface = (tok.text or '').strip()
-                if upos == 'PUNCT' or not surface or not any(ch.isalpha() for ch in surface):
-                    continue
-                cand_words += 1
-                is_core = lemma in RUBRIC_CORE_CONNECTORS
-                is_ud = upos in {'CCONJ', 'SCONJ'}
-                is_ext = is_ud or (lemma in extended_lemmas)
-                if is_core:
-                    core_cnt += 1
-                if is_ud:
-                    ud_conj_cnt += 1
-                if is_ext:
-                    ext_cnt += 1
-                    ext_lemmas_found.append(lemma)
+    # 2. Load & UDPipe-parse manual.before_review transcripts (includes Task 1 + full A2 corpus)
+    manual_records = _load_manual_a2_utterances(output_dir)
+    etalon_scores = _load_a2_etalon_scores()
 
-        file_records.append({
-            'Recording_Key': rec_key,
-            'Annotator': annotator,
-            'Exercise': exercise,
-            'Cand_words': cand_words,
-            'Core_cnt': core_cnt,
-            'UD_conj_cnt': ud_conj_cnt,
-            'Ext_cnt': ext_cnt,
-            'Ext_lemmas': ext_lemmas_found,
-        })
-
-    df_files_all = pd.DataFrame(file_records)
-    if df_files_all.empty:
-        print('No candidate utterances parsed from transcript files.')
-        return None, None
     study_keys = set(df_expert_ratings['Recording_Key'].dropna())
-    df_files = df_files_all[df_files_all['Recording_Key'].isin(study_keys)].copy()
-    if df_files.empty:
+
+    # Organize manual utterances by Recording_Key -> part -> list of (Annotator, utts)
+    man_by_rec = {}
+    for rec in manual_records:
+        man_by_rec.setdefault(rec['Recording_Key'], {}).setdefault(rec['Part'], []).append(
+            (rec['Annotator'], rec['Utterances'])
+        )
+
+    # 3. Study 18 All Tasks (Task 1 from manual_before_review part01 + Tasks 2+3 from release_A2_202410)
+    study_all_units = {}
+    for rk in sorted(study_keys):
+        t1_list = man_by_rec.get(rk, {}).get('part01', [])
+        rel_anns = {ann: ex_map for (r, ann), ex_map in rel_utts.items() if r == rk}
+        if not rel_anns:
+            continue
+        t1_sources = t1_list if t1_list else [(None, [])]
+        units = []
+        for _, t1_utts in t1_sources:
+            for ann, ex_map in sorted(rel_anns.items()):
+                comb_utts = list(t1_utts) + list(ex_map.get('exer2', [])) + list(ex_map.get('exer3', []))
+                met = _compute_token_metrics(comb_utts, lex_bundle)
+                met['has_t1'] = bool(t1_utts)
+                met['has_t23'] = True
+                met['n_annot'] = max(len(rel_anns), len(t1_list))
+                units.append(met)
+        study_all_units[rk] = units
+
+    # 4. Study 18 & Corpus-wide Task 2 only (exer2 in release_A2_202410)
+    corpus_t2_units = {}
+    for (rk, ann), ex_map in sorted(rel_utts.items()):
+        if 'exer2' not in ex_map:
+            continue
+        met = _compute_token_metrics(ex_map['exer2'], lex_bundle)
+        met['has_t1'] = False
+        met['has_t23'] = False
+        met['n_annot'] = 1
+        corpus_t2_units.setdefault(rk, []).append(met)
+    for rk, units in corpus_t2_units.items():
+        for u in units:
+            u['n_annot'] = len(units)
+
+    df_study_all = _aggregate_recording_units(study_all_units, lex_bundle)
+    df_corpus_t2 = _aggregate_recording_units(corpus_t2_units, lex_bundle)
+    for rk_df in (df_corpus_t2,):
+        rk_df['Official_Score_Pct'] = rk_df['Recording_Key'].map(lambda k: etalon_scores.get(k, {}).get('Official_Score_Pct', np.nan))
+        rk_df['Pass'] = rk_df['Recording_Key'].map(lambda k: etalon_scores.get(k, {}).get('Pass', None))
+        rk_df['In_Study18'] = rk_df['Recording_Key'].isin(study_keys)
+        rk_df['Recording'] = rk_df['Recording_Key'].map(
+            lambda k: format_recording_label(k, label_map) if k in study_keys else k
+        )
+
+    # 5. Full A2 Corpus All Tasks (manual.before_review across both batches, N ~ 73)
+    corpus_all_units = {}
+    for rk, parts in sorted(man_by_rec.items()):
+        p1_list = parts.get('part01', [])
+        p2_list = parts.get('part02', [])
+        full_list = parts.get('full', [])
+        units = []
+        if full_list:
+            for _, utts in full_list:
+                met = _compute_token_metrics(utts, lex_bundle)
+                met['has_t1'] = True
+                met['has_t23'] = True
+                met['n_annot'] = len(full_list)
+                units.append(met)
+        elif p1_list and p2_list:
+            n_eff = max(len(p1_list), len(p2_list))
+            for _, u1 in p1_list:
+                for _, u2 in p2_list:
+                    met = _compute_token_metrics(list(u1) + list(u2), lex_bundle)
+                    met['has_t1'] = True
+                    met['has_t23'] = True
+                    met['n_annot'] = n_eff
+                    units.append(met)
+        elif p1_list or p2_list:
+            src = p1_list if p1_list else p2_list
+            for _, u in src:
+                met = _compute_token_metrics(u, lex_bundle)
+                met['has_t1'] = bool(p1_list)
+                met['has_t23'] = bool(p2_list)
+                met['n_annot'] = len(src)
+                units.append(met)
+        if units:
+            corpus_all_units[rk] = units
+
+    df_corpus_all = _aggregate_recording_units(corpus_all_units, lex_bundle)
+    df_corpus_all['Official_Score_Pct'] = df_corpus_all['Recording_Key'].map(
+        lambda k: etalon_scores.get(k, {}).get('Official_Score_Pct', np.nan)
+    )
+    df_corpus_all['Pass'] = df_corpus_all['Recording_Key'].map(
+        lambda k: etalon_scores.get(k, {}).get('Pass', None)
+    )
+    df_corpus_all['In_Study18'] = df_corpus_all['Recording_Key'].isin(study_keys)
+    df_corpus_all['Recording'] = df_corpus_all['Recording_Key'].map(
+        lambda k: format_recording_label(k, label_map) if k in study_keys else k
+    )
+
+    if df_study_all.empty:
         print('No parsed transcripts matched the 18 study recordings.')
         return None, None
 
-    # First aggregate exer2 + exer3 per (Recording_Key, Annotator), then average across annotators
-    def _summarize_scope(sub_df, prefix):
-        ann_grp = sub_df.groupby(['Recording_Key', 'Annotator'], as_index=False).agg({
-            'Cand_words': 'sum',
-            'Core_cnt': 'sum',
-            'UD_conj_cnt': 'sum',
-            'Ext_cnt': 'sum',
-            'Ext_lemmas': lambda lists: [x for lst in lists for x in lst],
-        })
-        ann_grp['Core_per_100w'] = 100.0 * ann_grp['Core_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
-        ann_grp['UD_per_100w'] = 100.0 * ann_grp['UD_conj_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
-        ann_grp['Ext_per_100w'] = 100.0 * ann_grp['Ext_cnt'] / ann_grp['Cand_words'].replace(0, np.nan)
-        ann_grp['Ext_unique'] = ann_grp['Ext_lemmas'].map(lambda lst: len(set(lst)))
+    # Rename study columns cleanly and merge Task 2 only + Expert Cohesion
+    rename_clean = {
+        'Cand_words': 'Cand words',
+        'Prim_cnt': 'Prim cnt',
+        'Prim_per_100w': 'Prim / 100w',
+        'Prim_unique': 'Unique types',
+        'Prim_entropy': 'Entropy (bits)',
+        'Prim_perplexity': 'Perplexity',
+        'Prim_evenness': 'Evenness',
+        'A_share_pct': "'a' share (%)",
+        'All_per_100w': 'All CzeDLex / 100w',
+        'Core_per_100w': 'Core / 100w',
+        'UD_per_100w': 'UD conj / 100w',
+    }
+    df_study_all = df_study_all.rename(columns=rename_clean)
+    df_t2_study = df_corpus_t2[df_corpus_t2['Recording_Key'].isin(study_keys)].rename(columns={
+        'Cand_words': 'T2 Cand words',
+        'Prim_per_100w': 'T2 Prim / 100w',
+        'Prim_unique': 'T2 Unique types',
+        'Prim_entropy': 'T2 Entropy (bits)',
+        'Prim_perplexity': 'T2 Perplexity',
+        'A_share_pct': "T2 'a' share (%)",
+        'All_per_100w': 'T2 All CzeDLex / 100w',
+        'Core_per_100w': 'T2 Core / 100w',
+        'UD_per_100w': 'T2 UD conj / 100w',
+    })[[
+        'Recording_Key', 'T2 Cand words', 'T2 Prim / 100w', 'T2 Unique types',
+        'T2 Entropy (bits)', 'T2 Perplexity', "T2 'a' share (%)",
+        'T2 All CzeDLex / 100w', 'T2 Core / 100w', 'T2 UD conj / 100w',
+    ]]
 
-        rec_rows = []
-        for rec_key, grp in ann_grp.groupby('Recording_Key'):
-            from collections import Counter
-            all_lemmas = Counter(x for lst in grp['Ext_lemmas'] for x in lst)
-            top_str = ', '.join(f'{w}({c})' for w, c in all_lemmas.most_common(5))
-            rec_rows.append({
-                'Recording_Key': rec_key,
-                f'{prefix}N annot': int(grp['Annotator'].nunique()),
-                f'{prefix}Cand words': float(grp['Cand_words'].mean()),
-                f'{prefix}Ext cnt': float(grp['Ext_cnt'].mean()),
-                f'{prefix}Ext / 100w': float(grp['Ext_per_100w'].mean()),
-                f'{prefix}Unique types': float(grp['Ext_unique'].mean()),
-                f'{prefix}Core / 100w': float(grp['Core_per_100w'].mean()),
-                f'{prefix}UD conj / 100w': float(grp['UD_per_100w'].mean()),
-                f'{prefix}Top connectors': top_str,
-            })
-        return pd.DataFrame(rec_rows)
-
-    df_comb = _summarize_scope(df_files, '')
-    df_t2 = _summarize_scope(df_files[df_files['Exercise'].eq('exer2')], 'T2 ')
-
-    # Merge expert Global: Cohesion scores
     cohesion_col = 'Global: Cohesion'
     exp_all = df_expert_ratings.groupby('Recording_Key')[cohesion_col].mean().rename('Cohesion mean (all)')
     exp_peers = (
@@ -3875,7 +4492,7 @@ def cohesion_connector_analysis(
     )
 
     df_res = (
-        df_comb.merge(df_t2[['Recording_Key', 'T2 Cand words', 'T2 Ext / 100w', 'T2 Unique types']], on='Recording_Key', how='left')
+        df_study_all.merge(df_t2_study, on='Recording_Key', how='left')
         .merge(exp_all, on='Recording_Key', how='left')
         .merge(exp_peers, on='Recording_Key', how='left')
         .merge(e1_cohesion, on='Recording_Key', how='left')
@@ -3885,20 +4502,50 @@ def cohesion_connector_analysis(
         sorted(range(len(df_res)), key=lambda i: _label_sort_key(df_res.loc[i, 'Recording']))
     ].reset_index(drop=True)
 
+    # Diagnostic check on Secondary vs Primary CzeDLex & 'ne' polysemy on full corpus
+    sec_tot = Counter()
+    prim_tot = Counter()
+    for units in corpus_all_units.values():
+        sec_tot.update(units[0]['Sec_counter'])
+        prim_tot.update(units[0]['Prim_counter'])
+    prim_total_hits = sum(prim_tot.values())
+    ne_pct = 100.0 * prim_tot.get('ne', 0) / prim_total_hits if prim_total_hits else 0.0
+    a_pct_glob = 100.0 * prim_tot.get('a', 0) / prim_total_hits if prim_total_hits else 0.0
+
+    n_lex_prim = int(lex_bundle['df']['category'].eq('primary').sum())
+    n_lex_sec = int(lex_bundle['df']['category'].eq('secondary').sum())
+    print(
+        f'Objective Cohesion Analysis using CzeDLex 1.1 Dev Word Lexicon '
+        f'({n_lex_prim} primary + {n_lex_sec} secondary = {n_lex_prim + n_lex_sec} words; punct "- : ;" & #neg excluded):'
+    )
+    print(
+        f'  - Scopes: All Tasks (Task 1 from manual.before_review + Tasks 2+3 from {resolved_dir.name}) '
+        f'and T2 (Task 2 exer2 only; N = {len(df_res)} study recordings).'
+    )
+    print(
+        f"  - Lexical transparency (Full A2 corpus): Primary hits dominated by 'a' ({a_pct_glob:.1f}%) and 'ne' ({ne_pct:.1f}%); "
+        f"top Secondary hits: {', '.join(f'{w}({c})' for w, c in sec_tot.most_common(6))}."
+    )
+
     display_cols = [
-        'Recording', 'N annot', 'Cand words', 'Ext cnt', 'Ext / 100w', 'Unique types',
-        'Core / 100w', 'UD conj / 100w', 'T2 Ext / 100w',
-        'Cohesion mean (all)', 'Cohesion mean (excl E1)', 'Expert 1 Cohesion', 'Top connectors',
+        'Recording', 'N annot', 'Cand words', 'Prim / 100w', 'Unique types',
+        'Entropy (bits)', 'Perplexity', "'a' share (%)", 'All CzeDLex / 100w',
+        'T2 Prim / 100w', 'T2 Perplexity',
+        'Cohesion mean (all)', 'Expert 1 Cohesion', 'Top connectors',
     ]
-    print(f'Objective Cohesion Analysis on UDPipe-Parsed Candidate Transcripts ({resolved_dir.name}, N = {len(df_res)} recordings):')
-    print('  Column key: T2 = Task 2 (exer2) only (unprefixed = Tasks 2+3 combined); Ext = CCONJ/SCONJ + extended Czech connectors; Core = rubric core (a, ale, protože, jako, pak, například).')
+    print('\nStudy Recordings (R1–R18): CzeDLex Primary/All Density, Shannon Entropy, Perplexity & Task 2 Comparison:')
     print(df_res[display_cols].to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
+    dist_cols = [
+        'Cand words', 'Prim / 100w', 'Unique types', 'Entropy (bits)', 'Perplexity',
+        "'a' share (%)", 'All CzeDLex / 100w', 'Core / 100w', 'UD conj / 100w',
+        'T2 Cand words', 'T2 Prim / 100w', 'T2 Unique types', 'T2 Entropy (bits)', 'T2 Perplexity', "T2 'a' share (%)",
+    ]
     dist_rows = []
-    for metric_col in ['Cand words', 'Ext cnt', 'Ext / 100w', 'Unique types', 'Core / 100w', 'UD conj / 100w', 'T2 Ext / 100w']:
+    for metric_col in dist_cols:
         s = df_res[metric_col].dropna()
         dist_rows.append({
-            'Metric (Tasks 2+3 unless T2)': metric_col,
+            'Metric (All Tasks 1+2+3 unless T2)': metric_col,
             'Mean': float(s.mean()),
             'SD': float(s.std(ddof=1)),
             'Min': float(s.min()),
@@ -3909,42 +4556,38 @@ def cohesion_connector_analysis(
             'IQR': float(s.quantile(0.75) - s.quantile(0.25)),
         })
     df_cohesion_summary = pd.DataFrame(dist_rows)
-    print('\nConnector Frequency Distribution Across the 18 Study Recordings (continuous spectrum vs. 0/1 binary rubric):')
+    print('\nStudy 18 Distribution Summary Across All Tasks (1+2+3) and Task 2 Only (continuous spectrum vs. 0/1 rubric):')
     print(df_cohesion_summary.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
-    df_all_corpus = _summarize_scope(df_files_all, '')
-    print(
-        f"\nCorpus-wide A2 reference ({resolved_dir.name}, N={len(df_all_corpus)} recordings): "
-        f"Extended connectors / 100w median={df_all_corpus['Ext / 100w'].median():.2f} "
-        f"(IQR={df_all_corpus['Ext / 100w'].quantile(0.75) - df_all_corpus['Ext / 100w'].quantile(0.25):.2f}, "
-        f"range={df_all_corpus['Ext / 100w'].min():.2f}–{df_all_corpus['Ext / 100w'].max():.2f}); "
-        f"Unique types median={df_all_corpus['Unique types'].median():.1f} "
-        f"(range={df_all_corpus['Unique types'].min():.1f}–{df_all_corpus['Unique types'].max():.1f})."
-    )
 
     if df_res['Expert 1 Cohesion'].notna().any():
         e1_zero = df_res[df_res['Expert 1 Cohesion'].eq(0)]
         e1_one = df_res[df_res['Expert 1 Cohesion'].eq(1)]
         if len(e1_zero) > 0 and len(e1_one) > 0:
-            u_dens, p_dens = stats.mannwhitneyu(e1_zero['Ext / 100w'], e1_one['Ext / 100w'], alternative='two-sided')
-            u_uniq, p_uniq = stats.mannwhitneyu(e1_zero['Unique types'], e1_one['Unique types'], alternative='two-sided')
-            rho_dens = float(stats.spearmanr(df_res['Ext / 100w'], df_res['Cohesion mean (all)']).statistic)
-            rho_uniq = float(stats.spearmanr(df_res['Unique types'], df_res['Cohesion mean (all)']).statistic)
-            print(
-                f"\nComparison by Expert 1 Cohesion score (0 on n={len(e1_zero)} recs vs. 1 on n={len(e1_one)} recs):\n"
-                f"  - Extended connectors / 100 words: median {e1_zero['Ext / 100w'].median():.2f} (E1=0) vs. "
-                f"{e1_one['Ext / 100w'].median():.2f} (E1=1), Mann-Whitney U={u_dens:.1f}, p={p_dens:.3f}; "
-                f"Spearman rho vs. all-expert Cohesion mean = {rho_dens:.3f}\n"
-                f"  - Unique connector types: median {e1_zero['Unique types'].median():.1f} (E1=0) vs. "
-                f"{e1_one['Unique types'].median():.1f} (E1=1), Mann-Whitney U={u_uniq:.1f}, p={p_uniq:.3f}; "
-                f"Spearman rho vs. all-expert Cohesion mean = {rho_uniq:.3f}"
-            )
+            print(f'\nComparison by Expert 1 Binary Cohesion Score (0 on n={len(e1_zero)} vs. 1 on n={len(e1_one)} recordings):')
+            for mcol, lbl in [
+                ('Prim / 100w', 'All Tasks CzeDLex Prim / 100w'),
+                ('Unique types', 'All Tasks Unique types'),
+                ('Perplexity', 'All Tasks Perplexity (2^H)'),
+                ('T2 Prim / 100w', 'Task 2 CzeDLex Prim / 100w'),
+                ('T2 Perplexity', 'Task 2 Perplexity (2^H)'),
+            ]:
+                u_stat, p_val = stats.mannwhitneyu(e1_zero[mcol], e1_one[mcol], alternative='two-sided')
+                rho_val = float(stats.spearmanr(df_res[mcol], df_res['Cohesion mean (all)']).statistic)
+                print(
+                    f'  - {lbl}: median {e1_zero[mcol].median():.2f} (E1=0) vs. '
+                    f'{e1_one[mcol].median():.2f} (E1=1), Mann-Whitney U={u_stat:.1f}, p={p_val:.3f}; '
+                    f'Spearman rho={rho_val:.3f}'
+                )
 
-    # Correlations between objective cohesion metrics and overall/criterion scores (experts N=18, students N=8)
-    coh_corr_cols = ['Ext / 100w', 'Unique types', 'T2 Ext / 100w', 'T2 Unique types', 'Core / 100w', 'UD conj / 100w', 'Cand words']
+    # Correlations on Study 18 (Experts N=18) and Student R1-R8 (N=8, Task 2 only!)
+    coh_corr_cols = [
+        'Prim / 100w', 'Unique types', 'Perplexity', "'a' share (%)", 'All CzeDLex / 100w',
+        'T2 Prim / 100w', 'T2 Unique types', 'T2 Perplexity', "T2 'a' share (%)", 'Cand words',
+    ]
 
-    def _compute_corr_table(merged_df, target_cols):
+    def _compute_corr_table(merged_df, target_cols, metric_cols):
         corr_rows = []
-        for cc in coh_corr_cols:
+        for cc in metric_cols:
             for tc in target_cols:
                 if tc not in merged_df.columns:
                     continue
@@ -3957,6 +4600,7 @@ def cohesion_connector_analysis(
                 corr_rows.append({
                     'Cohesion metric': cc,
                     'Target score': tc,
+                    'N': int(len(valid)),
                     'Pearson r': float(pr.statistic),
                     'p(r)': float(pr.pvalue),
                     'Spearman rho': float(sr.statistic),
@@ -3972,12 +4616,11 @@ def cohesion_connector_analysis(
     ]
     exp_means_corr = df_expert_ratings.groupby('Recording_Key')[exp_overall_targets + exp_crit_targets].mean()
     df_joined = df_res.set_index('Recording_Key').join(exp_means_corr)
-
-    df_exp_score_corrs = _compute_corr_table(df_joined, exp_overall_targets)
-    df_exp_crit_corrs = _compute_corr_table(df_joined, exp_crit_targets)
-    print(f'\nObjective Cohesion vs. Expert Overall Scores (N = {len(df_joined)} recordings):')
+    df_exp_score_corrs = _compute_corr_table(df_joined, exp_overall_targets, coh_corr_cols)
+    df_exp_crit_corrs = _compute_corr_table(df_joined, exp_crit_targets, coh_corr_cols)
+    print(f'\nObjective Cohesion vs. Expert Overall Scores (N = {len(df_joined)} study recordings):')
     print(df_exp_score_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
-    print(f'\nObjective Cohesion vs. Key Expert Criteria (N = {len(df_joined)} recordings):')
+    print(f'\nObjective Cohesion vs. Key Expert Criteria (N = {len(df_joined)} study recordings):')
     print(df_exp_crit_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
 
     df_stu_score_corrs = None
@@ -3987,67 +4630,348 @@ def cohesion_connector_analysis(
         stu_means_corr = stu_tmp.groupby('Recording_Key')[DOMAINS].mean()
         df_stu_joined = df_res.set_index('Recording_Key').join(stu_means_corr).dropna(subset=['Overall_Proficiency'])
         df_stu_score_corrs = _compute_corr_table(
-            df_stu_joined, ['Overall_Proficiency', 'Comprehensibility', 'Foreign_Accent']
+            df_stu_joined, ['Overall_Proficiency', 'Comprehensibility', 'Foreign_Accent'], coh_corr_cols
         )
-        print(f'\nObjective Cohesion vs. Student Scores (N = {len(df_stu_joined)} shared recordings):')
+        print(f'\nObjective Cohesion vs. Student Scores (N = {len(df_stu_joined)} recordings; note students heard Task 2 only):')
         print(df_stu_score_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    # 6. Full A2 Corpus (All Tasks N~73 & Task 2 N~31) + Official Exam Scores + Pass vs Fail + Clustering
+    df_corpus_all = df_corpus_all.rename(columns=rename_clean)
+    df_corpus_t2 = df_corpus_t2.rename(columns=rename_clean)
+    df_complete_all = df_corpus_all[df_corpus_all['Has T1'] & df_corpus_all['Has T23']].copy().reset_index(drop=True)
+
+    print(
+        f'\nFull A2 Corpus Coverage: All-Tasks manual transcripts = {len(df_corpus_all)} exams '
+        f'({len(df_complete_all)} complete with Task 1 + Tasks 2+3; {int(df_corpus_all["Official_Score_Pct"].notna().sum())} w/ official scores); '
+        f'Task 2 only ({resolved_dir.name}) = {len(df_corpus_t2)} exams ({int(df_corpus_t2["Official_Score_Pct"].notna().sum())} w/ official scores).'
+    )
+
+    corpus_summary_rows = []
+    for scope_lbl, sub_c in [
+        (f'All Tasks (full N={len(df_complete_all)})', df_complete_all),
+        (f'Task 2 only (N={len(df_corpus_t2)})', df_corpus_t2),
+    ]:
+        for mc in ['Cand words', 'Prim / 100w', 'Unique types', 'Entropy (bits)', 'Perplexity', "'a' share (%)", 'All CzeDLex / 100w']:
+            s = sub_c[mc].dropna()
+            corpus_summary_rows.append({
+                'Scope': scope_lbl,
+                'Metric': mc,
+                'Mean': float(s.mean()),
+                'SD': float(s.std(ddof=1)),
+                'Median': float(s.median()),
+                'IQR': float(s.quantile(0.75) - s.quantile(0.25)),
+                'Min': float(s.min()),
+                'Max': float(s.max()),
+            })
+    print('\nFull A2 Corpus Connector & Perplexity Distributions:')
+    print(pd.DataFrame(corpus_summary_rows).to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    corpus_metric_cols = ['Prim / 100w', 'Unique types', 'Entropy (bits)', 'Perplexity', "'a' share (%)", 'All CzeDLex / 100w', 'Cand words']
+    df_corr_all_official = _compute_corr_table(df_complete_all, ['Official_Score_Pct'], corpus_metric_cols)
+    df_corr_all_official.insert(0, 'Scope', 'All Tasks (full)')
+    df_corr_t2_official = _compute_corr_table(df_corpus_t2, ['Official_Score_Pct'], corpus_metric_cols)
+    df_corr_t2_official.insert(0, 'Scope', 'Task 2 only')
+    df_corpus_corrs = pd.concat([df_corr_all_official, df_corr_t2_official], ignore_index=True)
+    print('\nFull A2 Corpus: Objective Cohesion vs. Official ÚJOP Score (%):')
+    print(df_corpus_corrs.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+
+    # Pass vs. Fail comparison on complete All-Tasks exams
+    pf_df = df_complete_all[df_complete_all['Pass'].isin([True, False])].copy()
+    pf_rows = []
+    if pf_df['Pass'].nunique() == 2:
+        g_pass = pf_df[pf_df['Pass'].eq(True)]
+        g_fail = pf_df[pf_df['Pass'].eq(False)]
+        for mc in corpus_metric_cols:
+            u_stat, p_val = stats.mannwhitneyu(g_pass[mc], g_fail[mc], alternative='two-sided')
+            r_rb = 1.0 - (2.0 * u_stat) / (len(g_pass) * len(g_fail))
+            pf_rows.append({
+                'Metric': mc,
+                f'Pass med (n={len(g_pass)})': float(g_pass[mc].median()),
+                f'Fail med (n={len(g_fail)})': float(g_fail[mc].median()),
+                f'Pass mean': float(g_pass[mc].mean()),
+                f'Fail mean': float(g_fail[mc].mean()),
+                'Mann-Whitney U': float(u_stat),
+                'p-value': float(p_val),
+                'Rank-biserial r': float(-r_rb),
+            })
+        df_pass_fail = pd.DataFrame(pf_rows)
+        print(f'\nFull A2 Corpus (All Tasks): Pass (n={len(g_pass)}) vs. Fail (n={len(g_fail)}) Candidates:')
+        print(df_pass_fail.to_string(index=False, float_format=lambda x: f'{x:.3f}'))
+    else:
+        df_pass_fail = pd.DataFrame()
+
+    # Multivariate K-means clustering on complete All-Tasks corpus
+    cluster_features = ['Prim / 100w', 'Unique types', 'Perplexity']
+    X_raw = df_complete_all[cluster_features].to_numpy(dtype=float)
+    X_std = StandardScaler().fit_transform(X_raw)
+    sil_scores = {}
+    models_k = {}
+    for k_val in (2, 3, 4):
+        if len(df_complete_all) > k_val:
+            km = KMeans(n_clusters=k_val, random_state=42, n_init=20)
+            labs = km.fit_predict(X_std)
+            sil_scores[k_val] = float(silhouette_score(X_std, labs))
+            models_k[k_val] = labs
+    chosen_k = 3 if (3 in sil_scores and sil_scores[3] >= 0.25) else max(sil_scores, key=sil_scores.get)
+    raw_labels = models_k[chosen_k]
+
+    # Deterministically order clusters from lowest to highest Perplexity
+    df_complete_all['Cluster_raw'] = raw_labels
+    order_raw = (
+        df_complete_all.groupby('Cluster_raw')['Perplexity']
+        .mean().sort_values(ascending=True).index.tolist()
+    )
+    cluster_map = {old: idx + 1 for idx, old in enumerate(order_raw)}
+    df_complete_all['Cluster'] = df_complete_all['Cluster_raw'].map(cluster_map)
+
+    def _cluster_desc(row):
+        if row['Perplexity'] <= df_complete_all['Perplexity'].quantile(0.35):
+            return 'Sparse / Repetitive'
+        if row['Perplexity'] >= df_complete_all['Perplexity'].quantile(0.65) and row['Unique types'] >= df_complete_all['Unique types'].median():
+            return 'Rich / Diverse'
+        return 'Dense / Repetitive-Moderate' if row["'a' share (%)"] > 45.0 else 'Moderate Balanced'
+
+    prof_rows = []
+    for cid, grp in df_complete_all.groupby('Cluster'):
+        study_recs = sorted(
+            grp.loc[grp['In_Study18'], 'Recording'].tolist(),
+            key=_label_sort_key,
+        )
+        pf_sub = grp[grp['Pass'].isin([True, False])]
+        pass_rate = 100.0 * pf_sub['Pass'].astype(float).mean() if len(pf_sub) else np.nan
+        prof_rows.append({
+            'Cluster': f'C{cid}',
+            'N': int(len(grp)),
+            'Cand words': float(grp['Cand words'].mean()),
+            'Prim / 100w': float(grp['Prim / 100w'].mean()),
+            'Unique types': float(grp['Unique types'].mean()),
+            'Entropy (bits)': float(grp['Entropy (bits)'].mean()),
+            'Perplexity': float(grp['Perplexity'].mean()),
+            "'a' share (%)": float(grp["'a' share (%)"].mean()),
+            'Official Score (%)': float(grp['Official_Score_Pct'].mean()),
+            'Pass (%)': pass_rate,
+            'Study recordings': ', '.join(study_recs) if study_recs else '—',
+        })
+    df_cluster_profiles = pd.DataFrame(prof_rows)
+    df_cluster_profiles['Profile'] = [_cluster_desc(r) for _, r in df_cluster_profiles.iterrows()]
+
+    sil_str = ', '.join(f'k={k}: {v:.3f}' for k, v in sorted(sil_scores.items()))
+    print(f'\nMultivariate K-Means Discourse Clustering on Full A2 Corpus (N={len(df_complete_all)}, Silhouette [{sil_str}] -> selected k={chosen_k}):')
+    print(df_cluster_profiles.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
+
+    scored_groups = [
+        grp['Official_Score_Pct'].dropna().to_numpy()
+        for _, grp in df_complete_all.groupby('Cluster')
+        if grp['Official_Score_Pct'].notna().any()
+    ]
+    kw_stat, kw_p = (stats.kruskal(*scored_groups) if len(scored_groups) >= 2 else (np.nan, np.nan))
+    print(f'Kruskal-Wallis test of Official Score (%) across {chosen_k} discourse clusters: H={kw_stat:.3f}, p={kw_p:.3f}')
+
+    # Flag extreme cases for manual listening (including R1 and R18 as noted in Dec 18 meeting)
+    highlight_keys = {'A2-221205_01', 'A2-221205_18'}
+    for col in ('Prim / 100w', 'Perplexity', "'a' share (%)"):
+        highlight_keys.add(df_res.loc[df_res[col].idxmax(), 'Recording_Key'])
+        highlight_keys.add(df_res.loc[df_res[col].idxmin(), 'Recording_Key'])
+    df_extremes = df_res[df_res['Recording_Key'].isin(highlight_keys)][
+        ['Recording', 'Cand words', 'Prim / 100w', 'Unique types', 'Perplexity', "'a' share (%)",
+         'T2 Prim / 100w', 'T2 Perplexity', 'Expert 1 Cohesion', 'Top connectors']
+    ]
+    print('\nExtreme / Flagged Study Recordings for Manual Listening Check (incl. R1 & R18):')
+    print(df_extremes.to_string(index=False, float_format=lambda x: f'{x:.2f}'))
 
     df_res.attrs['expert_score_corrs'] = df_exp_score_corrs
     df_res.attrs['expert_criterion_corrs'] = df_exp_crit_corrs
     df_res.attrs['student_score_corrs'] = df_stu_score_corrs
+    df_res.attrs['df_corpus_all'] = df_complete_all
+    df_res.attrs['df_corpus_t2'] = df_corpus_t2
+    df_res.attrs['df_cluster_profiles'] = df_cluster_profiles
+    df_res.attrs['df_corpus_corrs'] = df_corpus_corrs
+    df_res.attrs['df_pass_fail'] = df_pass_fail
+    df_res.attrs['kruskal_clusters'] = (float(kw_stat), float(kw_p))
+    df_res.attrs['silhouette_scores'] = sil_scores
 
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6.2), gridspec_kw={'width_ratios': [1.35, 1.0]})
-    plot_c = df_res.sort_values('Ext / 100w', ascending=True).reset_index(drop=True)
+    # Figure 1: Study R1-R18 (2x2)
+    from matplotlib.patches import Patch
+    fig, axes = plt.subplots(2, 2, figsize=(16, 11.5))
+    ax_a, ax_b, ax_c, ax_d = axes.ravel()
+
+    plot_c = df_res.sort_values('Prim / 100w', ascending=True).reset_index(drop=True)
     y_c = np.arange(len(plot_c))
+    has_e1 = df_res['Expert 1 Cohesion'].notna().any()
     bar_cols = [
         '#D55E00' if val == 0 else '#009E73' if val == 1 else '#4C72B0'
         for val in plot_c['Expert 1 Cohesion']
     ]
-    ax1.barh(y_c, plot_c['Ext / 100w'], color=bar_cols, alpha=0.88)
+    ax_a.barh(y_c, plot_c['Prim / 100w'], color=bar_cols, alpha=0.88)
     for idx, row in plot_c.iterrows():
-        ax1.text(
-            row['Ext / 100w'] + 0.2, idx,
-            f"{row['Ext / 100w']:.1f}/100w ({row['Unique types']:.1f} types, {row['Cand words']:.0f}w)",
-            va='center', ha='left', fontsize=8.0
+        ax_a.text(
+            row['Prim / 100w'] + 0.25, idx,
+            f"{row['Prim / 100w']:.1f}/100w (2^H={row['Perplexity']:.1f}, a={row['\'a\' share (%)']:.0f}%)",
+            va='center', ha='left', fontsize=7.8,
         )
-    ax1.set_yticks(y_c, plot_c['Recording'])
-    ax1.set_xlim(0, plot_c['Ext / 100w'].max() * 1.48)
-    ax1.set_xlabel('Extended Czech connectors per 100 candidate words (Tasks 2 + 3)')
-    ax1.set_title('Connector density across R1–R18 vs. Expert 1 Cohesion rating')
-    from matplotlib.patches import Patch
-    if plot_c['Expert 1 Cohesion'].notna().any():
-        ax1.legend(handles=[
+    ax_a.set_yticks(y_c, plot_c['Recording'])
+    ax_a.set_xlim(0, plot_c['Prim / 100w'].max() * 1.55)
+    ax_a.set_xlabel('CzeDLex Primary connectors per 100 candidate words (All Tasks)')
+    ax_a.set_title('(a) All-Tasks Connector Density across R1–R18 vs. Expert 1 Cohesion')
+    if has_e1:
+        ax_a.legend(handles=[
             Patch(color='#009E73', label='Expert 1 = 1 (peers = 1.0)'),
             Patch(color='#D55E00', label='Expert 1 = 0 (peers = 1.0)'),
         ], loc='lower right', fontsize=8.5)
 
-    if df_res['Expert 1 Cohesion'].notna().any() and (df_res['Expert 1 Cohesion'] == 0).any() and (df_res['Expert 1 Cohesion'] == 1).any():
-        g0 = df_res[df_res['Expert 1 Cohesion'].eq(0)]['Ext / 100w'].to_numpy()
-        g1 = df_res[df_res['Expert 1 Cohesion'].eq(1)]['Ext / 100w'].to_numpy()
-        bp = ax2.boxplot([g0, g1], tick_labels=['Expert 1 = 0\n(peers = 1.0)', 'Expert 1 = 1\n(peers = 1.0)'],
-                         patch_artist=True, widths=0.45, showfliers=False)
-        for patch, c in zip(bp['boxes'], ['#D55E00', '#009E73']):
+    # Panel (b): Task 2 only vs. All Tasks density scatter
+    stu_keys = set(df_student_ratings['Recording'].map(recording_key)) if df_student_ratings is not None else set()
+    is_stu = df_res['Recording_Key'].isin(stu_keys)
+    ax_b.scatter(df_res.loc[~is_stu, 'Prim / 100w'], df_res.loc[~is_stu, 'T2 Prim / 100w'],
+                 color='#4C72B0', s=55, alpha=0.85, label='Expert-only (R9–R18)')
+    if is_stu.any():
+        ax_b.scatter(df_res.loc[is_stu, 'Prim / 100w'], df_res.loc[is_stu, 'T2 Prim / 100w'],
+                     color='#D55E00', marker='D', s=65, alpha=0.9, label='Student-rated (R1–R8)')
+    lim_b = max(df_res['Prim / 100w'].max(), df_res['T2 Prim / 100w'].max()) * 1.08
+    ax_b.plot([0, lim_b], [0, lim_b], '--', color='#666666', lw=1.0, alpha=0.7)
+    for _, row in df_res.iterrows():
+        ax_b.annotate(row['Recording'], (row['Prim / 100w'], row['T2 Prim / 100w']),
+                      xytext=(4, 3), textcoords='offset points', fontsize=7.8)
+    r_t2_all = stats.spearmanr(df_res['Prim / 100w'], df_res['T2 Prim / 100w']).statistic
+    ax_b.set_xlabel('All Tasks (1+2+3) CzeDLex Primary / 100w')
+    ax_b.set_ylabel('Task 2 only CzeDLex Primary / 100w')
+    ax_b.set_title(f'(b) All Tasks vs. Task 2 Connector Density (Spearman ρ = {r_t2_all:.2f})')
+    ax_b.legend(loc='upper left', fontsize=8.5)
+    ax_b.grid(alpha=0.2)
+
+    # Panel (c): Density vs. Perplexity (bubble size = unique types, color = 'a' share %)
+    sc_c = ax_c.scatter(
+        df_res['Prim / 100w'], df_res['Perplexity'],
+        s=df_res['Unique types'] * 16,
+        c=df_res["'a' share (%)"], cmap='viridis_r', vmin=15, vmax=75,
+        edgecolors='#222222', linewidths=0.7, alpha=0.9,
+    )
+    for _, row in df_res.iterrows():
+        ax_c.annotate(row['Recording'], (row['Prim / 100w'], row['Perplexity']),
+                      xytext=(5, 4), textcoords='offset points', fontsize=8.0)
+    fig.colorbar(sc_c, ax=ax_c, label="Share of 'a' among connectors (%)")
+    ax_c.set_xlabel('All Tasks CzeDLex Primary / 100w')
+    ax_c.set_ylabel('Connector Perplexity (2^H, effective repertoire size)')
+    ax_c.set_title('(c) Density vs. Perplexity & Bare-"a" Dominance (size = unique types)')
+    ax_c.grid(alpha=0.2)
+
+    # Panel (d): Expert 1 Cohesion = 0 vs 1 boxplots (Density & Perplexity) or Task 2 Perplexity comparison
+    if has_e1 and (df_res['Expert 1 Cohesion'] == 0).any() and (df_res['Expert 1 Cohesion'] == 1).any():
+        g0_d = df_res[df_res['Expert 1 Cohesion'].eq(0)]['Prim / 100w'].to_numpy()
+        g1_d = df_res[df_res['Expert 1 Cohesion'].eq(1)]['Prim / 100w'].to_numpy()
+        g0_p = df_res[df_res['Expert 1 Cohesion'].eq(0)]['Perplexity'].to_numpy()
+        g1_p = df_res[df_res['Expert 1 Cohesion'].eq(1)]['Perplexity'].to_numpy()
+        bp_d = ax_d.boxplot(
+            [g0_d, g1_d, g0_p, g1_p],
+            positions=[1, 2, 4, 5],
+            tick_labels=['E1=0\nDensity', 'E1=1\nDensity', 'E1=0\nPerp.', 'E1=1\nPerp.'],
+            patch_artist=True, widths=0.55, showfliers=False,
+        )
+        for patch, c in zip(bp_d['boxes'], ['#D55E00', '#009E73', '#D55E00', '#009E73']):
             patch.set_facecolor(c)
             patch.set_alpha(0.35)
         rng = np.random.default_rng(42)
-        for pos, vals, c in [(1, g0, '#D55E00'), (2, g1, '#009E73')]:
-            ax2.scatter(pos + rng.uniform(-0.08, 0.08, len(vals)), vals, color=c, s=45, zorder=3)
-        ax2.set_ylabel('Extended connectors per 100 candidate words')
-        ax2.set_title('Connector density by Expert 1 binary Cohesion score')
+        for pos, vals, c in [(1, g0_d, '#D55E00'), (2, g1_d, '#009E73'), (4, g0_p, '#D55E00'), (5, g1_p, '#009E73')]:
+            ax_d.scatter(pos + rng.uniform(-0.08, 0.08, len(vals)), vals, color=c, s=38, zorder=3)
+        ax_d.axvline(3.0, color='#888888', linestyle=':', lw=1.0)
+        ax_d.set_ylabel('Value (/100w or effective types 2^H)')
+        ax_d.set_title('(d) Density & Perplexity by Expert 1 Binary Cohesion Score')
     else:
-        ax2.scatter(df_res['Unique types'], df_res['Ext / 100w'], color='#0072B2', s=55)
+        ax_d.scatter(df_res['Unique types'], df_res['Perplexity'], color='#0072B2', s=60)
         for _, row in df_res.iterrows():
-            ax2.annotate(row['Recording'], (row['Unique types'], row['Ext / 100w']), xytext=(4, 3), textcoords='offset points', fontsize=8)
-        ax2.set_xlabel('Unique connector lemmas used')
-        ax2.set_ylabel('Extended connectors per 100 candidate words')
-        ax2.set_title('Connector diversity vs. density across R1–R18')
+            ax_d.annotate(row['Recording'], (row['Unique types'], row['Perplexity']), xytext=(4, 3), textcoords='offset points', fontsize=8)
+        ax_d.set_xlabel('Unique CzeDLex Primary types')
+        ax_d.set_ylabel('Connector Perplexity (2^H)')
+        ax_d.set_title('(d) Unique Connector Types vs. Perplexity across R1–R18')
 
-    fig.suptitle('Transcript-Based Cohesion Analysis (UDPipe-Parsed Candidate Speech, Tasks 2 + 3)', y=1.01)
+    fig.suptitle('CzeDLex Objective Cohesion Analysis Across R1–R18 (All Tasks vs. Task 2 Only)', y=1.01, fontsize=13)
     fig.tight_layout()
     _save_figure(fig, output_dir / 'fig_cohesion_connector_analysis.pdf', dpi=150, bbox_inches='tight')
     plt.close(fig)
+
+    # Figure 2: Full A2 Corpus Multivariate Clustering & Official Exam Outcomes (1x3)
+    fig2, (cx1, cx2, cx3) = plt.subplots(1, 3, figsize=(17.5, 5.6))
+    cluster_palette = ['#D55E00', '#0072B2', '#009E73', '#CC79A7']
+    for cid in sorted(df_complete_all['Cluster'].unique()):
+        c_sub = df_complete_all[df_complete_all['Cluster'].eq(cid)]
+        c_col = cluster_palette[(cid - 1) % len(cluster_palette)]
+        prof_lbl = df_cluster_profiles.loc[df_cluster_profiles['Cluster'].eq(f'C{cid}'), 'Profile'].iloc[0]
+        pass_mask = c_sub['Pass'].eq(True)
+        fail_mask = c_sub['Pass'].eq(False)
+        unk_mask = ~c_sub['Pass'].isin([True, False])
+        if pass_mask.any():
+            cx1.scatter(c_sub.loc[pass_mask, 'Prim / 100w'], c_sub.loc[pass_mask, 'Perplexity'],
+                        color=c_col, marker='o', s=52, alpha=0.82, label=f'C{cid}: {prof_lbl} (n={len(c_sub)})')
+        if fail_mask.any():
+            cx1.scatter(c_sub.loc[fail_mask, 'Prim / 100w'], c_sub.loc[fail_mask, 'Perplexity'],
+                        color=c_col, marker='X', s=75, edgecolors='black', linewidths=0.7, alpha=0.95,
+                        label=None if pass_mask.any() else f'C{cid}: {prof_lbl} (n={len(c_sub)})')
+        if unk_mask.any():
+            cx1.scatter(c_sub.loc[unk_mask, 'Prim / 100w'], c_sub.loc[unk_mask, 'Perplexity'],
+                        color=c_col, marker='^', s=55, alpha=0.75,
+                        label=None if (pass_mask.any() or fail_mask.any()) else f'C{cid}: {prof_lbl} (n={len(c_sub)})')
+    for _, row in df_complete_all[df_complete_all['In_Study18']].iterrows():
+        cx1.annotate(row['Recording'], (row['Prim / 100w'], row['Perplexity']),
+                     xytext=(4, 3), textcoords='offset points', fontsize=7.5, fontweight='bold')
+    cx1.set_xlabel('CzeDLex Primary / 100w (All Tasks)')
+    cx1.set_ylabel('Connector Perplexity (2^H)')
+    cx1.set_title(f'(a) A2 Corpus (N={len(df_complete_all)}) K-Means Discourse Clusters (X = Fail)')
+    cx1.legend(loc='upper left', fontsize=7.8)
+    cx1.grid(alpha=0.2)
+
+    if not df_pass_fail.empty:
+        gp = pf_df[pf_df['Pass'].eq(True)]
+        gf = pf_df[pf_df['Pass'].eq(False)]
+        bp_pf = cx2.boxplot(
+            [gf['Perplexity'], gp['Perplexity'], gf['Unique types'], gp['Unique types']],
+            positions=[1, 2, 4, 5],
+            tick_labels=[f'Fail\nPerp.', f'Pass\nPerp.', f'Fail\nTypes', f'Pass\nTypes'],
+            patch_artist=True, widths=0.55, showfliers=False,
+        )
+        for patch, c in zip(bp_pf['boxes'], ['#D55E00', '#009E73', '#D55E00', '#009E73']):
+            patch.set_facecolor(c)
+            patch.set_alpha(0.35)
+        rng = np.random.default_rng(42)
+        for pos, vals, c in [
+            (1, gf['Perplexity'], '#D55E00'), (2, gp['Perplexity'], '#009E73'),
+            (4, gf['Unique types'], '#D55E00'), (5, gp['Unique types'], '#009E73'),
+        ]:
+            cx2.scatter(pos + rng.uniform(-0.08, 0.08, len(vals)), vals, color=c, s=24, alpha=0.75, zorder=3)
+        p_perp = df_pass_fail.loc[df_pass_fail['Metric'].eq('Perplexity'), 'p-value'].iloc[0]
+        p_uniq = df_pass_fail.loc[df_pass_fail['Metric'].eq('Unique types'), 'p-value'].iloc[0]
+        cx2.axvline(3.0, color='#888888', linestyle=':', lw=1.0)
+        cx2.set_ylabel('Connector Perplexity (2^H) / Unique types')
+        cx2.set_title(f'(b) Fail (n={len(gf)}) vs. Pass (n={len(gp)}): p_perp={p_perp:.3f}, p_types={p_uniq:.3f}')
+
+    c_ids = sorted(df_complete_all['Cluster'].unique())
+    c_score_groups = [
+        df_complete_all.loc[df_complete_all['Cluster'].eq(cid), 'Official_Score_Pct'].dropna().to_numpy()
+        for cid in c_ids
+    ]
+    bp_sc = cx3.boxplot(
+        c_score_groups,
+        positions=np.arange(1, len(c_ids) + 1),
+        tick_labels=[f'C{cid}\n(n={len(g)})' for cid, g in zip(c_ids, c_score_groups)],
+        patch_artist=True, widths=0.5, showfliers=False,
+    )
+    rng = np.random.default_rng(42)
+    for idx, (patch, vals) in enumerate(zip(bp_sc['boxes'], c_score_groups)):
+        c_col = cluster_palette[idx % len(cluster_palette)]
+        patch.set_facecolor(c_col)
+        patch.set_alpha(0.35)
+        cx3.scatter(idx + 1 + rng.uniform(-0.08, 0.08, len(vals)), vals, color=c_col, s=26, alpha=0.8, zorder=3)
+    cx3.axhline(60.0, color='#888888', linestyle='--', lw=1.0, label='60% pass threshold')
+    cx3.set_ylabel('Official ÚJOP A2 Score (%)')
+    cx3.set_title(f'(c) Official Exam Score by Cluster (Kruskal-Wallis H={kw_stat:.2f}, p={kw_p:.3f})')
+    cx3.legend(loc='lower right', fontsize=8.0)
+
+    fig2.suptitle(
+        f'Full A2 Corpus Discourse Profiles & Exam Performance (N={len(df_complete_all)} Complete Exams, All Tasks)',
+        y=1.02, fontsize=13,
+    )
+    fig2.tight_layout()
+    _save_figure(fig2, output_dir / 'fig_cohesion_clustering_a2_corpus.pdf', dpi=150, bbox_inches='tight')
+    plt.close(fig2)
     return df_res, df_cohesion_summary
 
 
