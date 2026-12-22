@@ -1396,7 +1396,6 @@ def parallel_panel_reliability_analysis(
 
     fig, ax = plt.subplots(figsize=(13, 8))
     colors = plt.get_cmap('tab20')(np.linspace(0, 1, len(expert_measure_columns)))
-    ci_label_used = False
     for measure, color in zip(expert_measure_columns, colors):
         subset = expert_criterion_result[
             expert_criterion_result['Measure'].eq(measure)
@@ -1415,13 +1414,6 @@ def parallel_panel_reliability_analysis(
             marker='o' if is_total else None,
             label=expert_criterion_labels[measure],
         )
-        ax.fill_between(
-            subset['Panel Size'], subset['ICC_LMM 95% CI lower'],
-            subset['ICC_LMM 95% CI upper'], color=color,
-            alpha=0.22 if is_total else 0.07,
-            label=f'95% {bootstrap_type} bootstrap CI' if not ci_label_used else None,
-        )
-        ci_label_used = True
     ax.axhline(0.80, color='#7F7F7F', linestyle='--', linewidth=1,
                label='Acceptable reliability (0.80)')
     ax.axhline(0.90, color='#7F7F7F', linestyle=':', linewidth=1,
