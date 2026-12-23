@@ -2065,7 +2065,7 @@ def parallel_panel_icc_validation(
         'ICC_anova_oneway', 'ICC_anova', 'ICC_lmm', 'Median Reliability',
         '95% CI lower', '95% CI upper', 'Delta_emp_ANOVA', 'Delta_lmm_ANOVA',
     ]].rename(columns={
-        'ICC_anova_oneway': 'ICC_anova(1,m)',
+        'ICC_anova_oneway': 'ICC_anova(1,p)',
         'ICC_anova': 'ICC_anova(2,m)',
         'ICC_lmm': 'ICC_lmm(2,m)',
         'Median Reliability': 'ICC_emp(m)',
@@ -2091,7 +2091,7 @@ def parallel_panel_icc_validation(
     )
     ax1.plot(
         panel_size_values, anova_oneway, color='#CC79A7', linewidth=2.0,
-        linestyle='-.', label='Theoretical ANOVA ICC(1,m)',
+        linestyle='-.', label='Theoretical ANOVA ICC(1,p)',
     )
     ax1.plot(
         panel_size_values, lmm, color='#009E73', linewidth=2.0,
