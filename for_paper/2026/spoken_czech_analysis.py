@@ -896,7 +896,7 @@ def krippendorff_alpha_ordinal(matrix):
     )
 
 
-def reliability_analysis(df_ratings, n_boot=2000, seed=42):
+def reliability_analysis(df_ratings, n_boot=2000, seed=42, print_results=True):
     rng = np.random.default_rng(seed)
     rows = []
     for domain in DOMAINS:
@@ -930,9 +930,347 @@ def reliability_analysis(df_ratings, n_boot=2000, seed=42):
             'ICC(3,k) [complete panel]': point[3],
         })
     result = pd.DataFrame(rows)
-    print('Inter-rater reliability (95% intervals resample raters, not recordings):')
-    print(result.to_string(index=False))
+    if print_results:
+        print('Inter-rater reliability (95% intervals resample raters, not recordings):')
+        print(result.to_string(index=False))
     return result
+
+
+def expert_reliability_analysis(
+    df_expert_ratings, n_boot=2000, seed=42, print_results=True
+):
+    """Summarize expert agreement for rubric criteria and holistic scores."""
+    rng = np.random.default_rng(seed)
+    measures = [
+        (criterion, criterion, EXPERT_CRITERION_MAX[criterion])
+        for criterion in EXPERT_CRITERIA
+    ] + [
+        ('Task 2 + Global total (%)', 'Expert_Task2_Global_Percent', 100),
+        ('Full exam total (%)', 'Expert_Full_Exam_Percent', 100),
+    ]
+    rows = []
+    for label, column, score_range in measures:
+        matrix = df_expert_ratings.pivot_table(
+            index='Recording_Key', columns='expert id', values=column
+        ).to_numpy(dtype=float)
+        values = matrix[np.isfinite(matrix)]
+        pairwise_differences = [
+            abs(left - right)
+            for ratings in matrix
+            for left, right in combinations(ratings[np.isfinite(ratings)], 2)
+        ]
+        alpha_samples = []
+        for _ in range(n_boot):
+            sampled = rng.integers(0, matrix.shape[1], size=matrix.shape[1])
+            alpha_samples.append(krippendorff_alpha_ordinal(matrix[:, sampled]))
+        finite_alpha_samples = np.asarray(alpha_samples, dtype=float)
+        finite_alpha_samples = finite_alpha_samples[np.isfinite(finite_alpha_samples)]
+        alpha_ci = (
+            np.percentile(finite_alpha_samples, [2.5, 97.5])
+            if finite_alpha_samples.size
+            else (np.nan, np.nan)
+        )
+
+        ratings = df_expert_ratings[
+            ['Recording_Key', 'expert id', column]
+        ].rename(columns={
+            'Recording_Key': 'recording_id',
+            'expert id': 'rater_id',
+            column: 'score',
+        })
+        if np.unique(values).size < 2:
+            components = None
+            fit_status = 'constant scores; ICC undefined'
+        else:
+            try:
+                components = _fit_lmm_variance_components(
+                    ratings, f'Expert {label}', verbose=False
+                )
+                fit_status = 'fitted'
+            except (RuntimeError, ValueError) as error:
+                components = None
+                fit_status = f'REML failed: {error}'
+
+        if components is None:
+            icc21 = icc31 = icc25 = icc35 = np.nan
+        else:
+            speaker = components['sigma2_speaker']
+            rater = components['sigma2_rater']
+            error = components['sigma2_error']
+            icc21_denominator = speaker + rater + error
+            icc31_denominator = speaker + error
+            icc25_denominator = speaker + (rater + error) / 5
+            icc35_denominator = speaker + error / 5
+            icc21 = speaker / icc21_denominator if icc21_denominator > 0 else np.nan
+            icc31 = speaker / icc31_denominator if icc31_denominator > 0 else np.nan
+            icc25 = speaker / icc25_denominator if icc25_denominator > 0 else np.nan
+            icc35 = speaker / icc35_denominator if icc35_denominator > 0 else np.nan
+
+        rows.append({
+            'Rater Group': 'Experts',
+            'Measure': label,
+            'Possible range': score_range,
+            'Mean': float(values.mean()) if values.size else np.nan,
+            'Variance': float(values.var(ddof=1)) if values.size > 1 else np.nan,
+            'Mean pairwise absolute difference (MAD)': (
+                float(np.mean(pairwise_differences))
+                if pairwise_differences else np.nan
+            ),
+            'MAD / range': (
+                float(np.mean(pairwise_differences) / score_range)
+                if pairwise_differences and score_range > 0 else np.nan
+            ),
+            'Exact agreement (%)': pairwise_exact_agreement(matrix) * 100,
+            'Krippendorff alpha [95% rater-bootstrap CI]': (
+                f'{krippendorff_alpha_ordinal(matrix):.3f} '
+                f'[{alpha_ci[0]:.3f}, {alpha_ci[1]:.3f}]'
+            ),
+            'ICC(2,1)': icc21,
+            'ICC(3,1)': icc31,
+            'ICC(2,5)': icc25,
+            'ICC(3,5)': icc35,
+            'ICC method': 'REML',
+            'ICC fit status': fit_status,
+        })
+
+    result = pd.DataFrame(rows)
+    if print_results:
+        print(
+            'Expert inter-rater agreement (pairwise statistics use raters sharing '
+            'each recording; ICCs use REML for the incomplete design):'
+        )
+        print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+    return result
+
+
+def student_reliability_analysis(
+    df_student_ratings, n_boot=2000, seed=42, print_results=True
+):
+    """Summarize student agreement using statistics comparable to expert results."""
+    student_reliability = reliability_analysis(
+        df_student_ratings, n_boot=n_boot, seed=seed, print_results=False
+    ).set_index('Criterion')
+    rows = []
+    for domain in DOMAINS:
+        matrix = df_student_ratings.pivot(
+            index='Recording', columns='Rater', values=domain
+        ).to_numpy(dtype=float)
+        values = matrix[np.isfinite(matrix)]
+        complete = np.isfinite(matrix).all(axis=0)
+        icc_matrix = matrix[:, complete]
+        point = compute_icc_variants(icc_matrix)
+        alpha_result = student_reliability.loc[domain]
+        alpha, alpha_lower, alpha_upper = map(
+            float,
+            re.match(
+                r'^\s*([-+]?\d*\.?\d+)\s+\[([-+]?\d*\.?\d+),\s*'
+                r'([-+]?\d*\.?\d+)\]',
+                alpha_result['Krippendorff alpha [95% CI]'],
+            ).groups(),
+        )
+        pairwise_differences = [
+            abs(left - right)
+            for ratings in matrix
+            for left, right in combinations(ratings[np.isfinite(ratings)], 2)
+        ]
+        score_range = 9
+        rows.append({
+            'Rater Group': 'Students',
+            'Measure': DOMAIN_LABELS[domain],
+            'Possible range': score_range,
+            'Mean': float(values.mean()),
+            'Variance': float(values.var(ddof=1)),
+            'Mean pairwise absolute difference (MAD)': float(np.mean(pairwise_differences)),
+            'MAD / range': float(np.mean(pairwise_differences) / score_range),
+            'Exact agreement (%)': pairwise_exact_agreement(matrix) * 100,
+            'Krippendorff alpha [95% rater-bootstrap CI]': (
+                f'{alpha:.3f} [{alpha_lower:.3f}, {alpha_upper:.3f}]'
+            ),
+            'ICC(2,1)': point[0],
+            'ICC(2,1) [95% rater-bootstrap CI]':
+                alpha_result.get('ICC(2,1) [95% rater-bootstrap CI]'),
+            'ICC(3,1)': point[1],
+            'ICC(2,90)': point[2],
+            'ICC(3,90)': point[3],
+            'ICC method': 'Balanced ANOVA',
+            'ICC panel size': icc_matrix.shape[1],
+        })
+
+    result = pd.DataFrame(rows)
+    if print_results:
+        print(
+            'Student inter-rater agreement (balanced ANOVA ICC; '
+            '95% intervals resample raters, not recordings):'
+        )
+        print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+    return result
+
+
+def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
+    """Plot reliability coefficients and descriptive agreement for one rater group."""
+    required_columns = {
+        'Rater Group', 'Measure', 'MAD / range', 'Exact agreement (%)',
+        'Krippendorff alpha [95% rater-bootstrap CI]',
+        'ICC(2,1)', 'ICC(3,1)',
+    }
+    if not required_columns.issubset(df_reliability.columns):
+        raise ValueError('Reliability results are missing plotting columns')
+    rater_groups = df_reliability['Rater Group'].dropna().unique()
+    if len(rater_groups) != 1:
+        raise ValueError('Plot one rater group at a time')
+    rater_group = rater_groups[0]
+    if rater_group not in ('Students', 'Experts'):
+        raise ValueError(f'Unsupported rater group: {rater_group}')
+
+    alpha = df_reliability[
+        'Krippendorff alpha [95% rater-bootstrap CI]'
+    ].astype(str).str.extract(
+        r'^\s*([-+]?\d*\.?\d+)\s+\[([-+]?\d*\.?\d+),\s*([-+]?\d*\.?\d+)\]'
+    ).apply(pd.to_numeric, errors='coerce')
+    plot_data = df_reliability.copy()
+    plot_data['Alpha'] = alpha[0]
+    plot_data['Alpha lower'] = alpha[1]
+    plot_data['Alpha upper'] = alpha[2]
+    plot_data = plot_data.sort_values(
+        'Alpha', ascending=True, na_position='last'
+    ).reset_index(drop=True)
+
+    color = {'Students': '#0072B2', 'Experts': '#D55E00'}[rater_group]
+
+    metric_specs = [
+        ('Alpha', 'Alpha', 'o'),
+        ('ICC(2,1)', 'ICC(2,1)', 's'),
+        ('ICC(3,1)', 'ICC(3,1)', '^'),
+    ]
+    panel_size = 5 if rater_group == 'Experts' else 90
+    panel_metric_specs = {
+        'Students': [('ICC(2,90)', 'ICC(2,90)', 'D'),
+                     ('ICC(3,90)', 'ICC(3,90)', 'v')],
+        'Experts': [('ICC(2,5)', 'ICC(2,5)', 'D'),
+                    ('ICC(3,5)', 'ICC(3,5)', 'v')],
+    }[rater_group]
+    metric_specs.extend(panel_metric_specs)
+    missing_columns = sorted({
+        column for _, column, _ in metric_specs
+        if column not in df_reliability.columns
+    })
+    if missing_columns:
+        raise ValueError(
+            f'{rater_group} reliability results are missing plot columns: '
+            f'{", ".join(missing_columns)}'
+        )
+    metric_offsets = np.linspace(-0.24, 0.24, len(metric_specs))
+    coefficient_columns = ['Alpha'] + [
+        column for _, column, _ in metric_specs[1:]
+    ]
+    finite_coefficients = plot_data[coefficient_columns].to_numpy(dtype=float)
+    finite_coefficients = finite_coefficients[np.isfinite(finite_coefficients)]
+    if not finite_coefficients.size:
+        finite_coefficients = np.array([0.0, 1.0])
+    axis_min = min(-0.2, float(finite_coefficients.min()) - 0.05)
+    axis_max = max(1.0, float(finite_coefficients.max()) + 0.05)
+
+    fig, (ax, stats_ax) = plt.subplots(
+        1, 2, figsize=(14, 8.5), sharey=True,
+        gridspec_kw={'width_ratios': [3, 1.55], 'wspace': 0.04},
+    )
+    y = np.arange(len(plot_data))
+    for index, row in plot_data.iterrows():
+        for offset, (metric, column, marker) in zip(metric_offsets, metric_specs):
+            estimate = row[column]
+            if not np.isfinite(estimate):
+                continue
+            point_y = index + offset
+            if metric == 'Alpha':
+                lower = row['Alpha lower']
+                upper = row['Alpha upper']
+                if np.isfinite(lower) and np.isfinite(upper):
+                    ax.errorbar(
+                        estimate, point_y,
+                        xerr=[[
+                            max(estimate - lower, 0),
+                        ], [
+                            max(upper - estimate, 0),
+                        ]],
+                        fmt='none', ecolor=color,
+                        elinewidth=1.1, capsize=2, zorder=1,
+                    )
+            ax.scatter(
+                estimate, point_y, marker=marker, s=38,
+                color=color, edgecolor='white',
+                linewidth=0.6, zorder=2,
+            )
+        mad_range = row['MAD / range']
+        stats_ax.text(
+            0.06, index,
+            f'{row["Exact agreement (%)"]:.1f}%'
+            if np.isfinite(row['Exact agreement (%)']) else 'n/a',
+            ha='left', va='center', fontsize=8.5,
+        )
+        stats_ax.text(
+            0.64, index,
+            f'{mad_range:.3f}' if np.isfinite(mad_range) else 'n/a',
+            ha='left', va='center', fontsize=8.5,
+        )
+
+    ax.axvline(0, color='#333333', linewidth=0.9)
+    ax.set_xlim(axis_min, axis_max)
+    ax.set_xticks(np.arange(np.floor(axis_min * 5) / 5, axis_max + 0.01, 0.2))
+    ax.set_xlabel('Reliability coefficient')
+    ax.set_yticks(
+        y,
+        plot_data['Measure'],
+        fontsize=8.5,
+    )
+    ax.set_ylim(len(plot_data) - 0.5, -0.5)
+    ax.grid(axis='x', alpha=0.2)
+    ax.set_axisbelow(True)
+
+    stats_ax.set_xlim(0, 1)
+    stats_ax.set_xticks([])
+    stats_ax.tick_params(axis='y', left=False, labelleft=False)
+    for spine in stats_ax.spines.values():
+        spine.set_visible(False)
+    stats_ax.text(
+        0.06, 1.015, 'Exact agr.', transform=stats_ax.transAxes,
+        ha='left', va='bottom', fontsize=8.5, fontweight='bold',
+    )
+    stats_ax.text(
+        0.64, 1.015, 'MAD/range', transform=stats_ax.transAxes,
+        ha='left', va='bottom', fontsize=8.5, fontweight='bold',
+    )
+    stats_ax.set_ylim(ax.get_ylim())
+
+    from matplotlib.lines import Line2D
+    metric_handles = [
+        Line2D(
+            [0], [0], marker=marker, linestyle='none', markersize=6,
+            markerfacecolor='#777777', markeredgecolor='white', label=metric,
+        )
+        for metric, _, marker in metric_specs
+    ]
+    fig.legend(
+        handles=metric_handles, loc='lower center', bbox_to_anchor=(0.43, 0.065),
+        ncol=len(metric_handles), frameon=False, title='Coefficient',
+    )
+    fig.suptitle(
+        f'{rater_group} agreement by measure\n'
+        'Alpha whiskers show rater-bootstrap 95% CIs; '
+        f'ICCs use {df_reliability["ICC method"].iloc[0]}; '
+        f'group ICCs use k={panel_size}. '
+        'Exact agreement and MAD/range are shown at right.',
+        y=0.99,
+    )
+    fig.tight_layout(rect=(0, 0.09, 1, 0.94))
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = f'fig_step3_{rater_group.lower()}_agreement.pdf'
+    _save_figure(
+        fig, output_dir / filename,
+        dpi=150, bbox_inches='tight',
+    )
+    plt.close(fig)
+    return output_dir / Path(filename).with_suffix('.png')
 
 
 def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=1000, seed=42):
@@ -1498,7 +1836,7 @@ def parallel_panel_reliability_analysis(
     return result
 
 
-def _fit_lmm_variance_components(ratings, panel_name):
+def _fit_lmm_variance_components(ratings, panel_name, verbose=True):
     import statsmodels.formula.api as smf
 
     data = ratings[['recording_id', 'rater_id', 'score']].copy()
@@ -1513,8 +1851,9 @@ def _fit_lmm_variance_components(ratings, panel_name):
     )
     data['rater_code'], _ = pd.factorize(data['rater_id'], sort=False)
 
-    print(f'Fitting REML mixed model for {panel_name}...', file=sys.stderr)
-    print(data.head(n=10), file=sys.stderr)
+    if verbose:
+        print(f'Fitting REML mixed model for {panel_name}...', file=sys.stderr)
+        print(data.head(n=10), file=sys.stderr)
     model = smf.mixedlm(
         'score ~ 1',
         data,
@@ -1551,7 +1890,12 @@ def _fit_lmm_variance_components(ratings, panel_name):
         random_effects[f'speaker[C(recording_code)[{index}]]']
         for index in range(len(recording_levels))
     ], dtype=float)
-    print(f'sigma2_speaker={variance_components["speaker"]:.4f}, sigma2_rater={variance_components["rater"]:.4f}', file=sys.stderr)
+    if verbose:
+        print(
+            f'sigma2_speaker={variance_components["speaker"]:.4f}, '
+            f'sigma2_rater={variance_components["rater"]:.4f}',
+            file=sys.stderr,
+        )
     return {
         'intercept': float(result.fe_params.iloc[0]),
         'speaker_effects': speaker_effects,
