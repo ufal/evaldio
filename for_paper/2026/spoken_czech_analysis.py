@@ -1007,6 +1007,7 @@ def expert_reliability_analysis(
             icc35 = speaker / icc35_denominator if icc35_denominator > 0 else np.nan
 
         rows.append({
+            'Rater Group': 'Experts',
             'Measure': label,
             'Possible range': score_range,
             'Mean': float(values.mean()) if values.size else np.nan,
@@ -1024,10 +1025,11 @@ def expert_reliability_analysis(
                 f'{krippendorff_alpha_ordinal(matrix):.3f} '
                 f'[{alpha_ci[0]:.3f}, {alpha_ci[1]:.3f}]'
             ),
-            'ICC(2,1) [REML]': icc21,
-            'ICC(3,1) [REML]': icc31,
-            'ICC(2,5) [REML]': icc25,
-            'ICC(3,5) [REML]': icc35,
+            'ICC(2,1)': icc21,
+            'ICC(3,1)': icc31,
+            'ICC(2,5)': icc25,
+            'ICC(3,5)': icc35,
+            'ICC method': 'REML',
             'ICC fit status': fit_status,
         })
 
@@ -1041,16 +1043,13 @@ def expert_reliability_analysis(
     return result
 
 
-def agreement_comparison_analysis(
-    df_student_ratings, df_expert_ratings, n_boot=2000, seed=42
+def student_reliability_analysis(
+    df_student_ratings, n_boot=2000, seed=42, print_results=True
 ):
-    """Return one comparable Step 3 agreement table for students and experts."""
+    """Summarize student agreement using statistics comparable to expert results."""
     student_reliability = reliability_analysis(
         df_student_ratings, n_boot=n_boot, seed=seed, print_results=False
     ).set_index('Criterion')
-    expert_reliability = expert_reliability_analysis(
-        df_expert_ratings, n_boot=n_boot, seed=seed, print_results=False
-    )
     rows = []
     for domain in DOMAINS:
         matrix = df_student_ratings.pivot(
@@ -1088,6 +1087,8 @@ def agreement_comparison_analysis(
                 f'{alpha:.3f} [{alpha_lower:.3f}, {alpha_upper:.3f}]'
             ),
             'ICC(2,1)': point[0],
+            'ICC(2,1) [95% rater-bootstrap CI]':
+                alpha_result.get('ICC(2,1) [95% rater-bootstrap CI]'),
             'ICC(3,1)': point[1],
             'ICC(2,5)': 5 * point[0] / (1 + 4 * point[0]),
             'ICC(3,5)': 5 * point[1] / (1 + 4 * point[1]),
@@ -1097,38 +1098,31 @@ def agreement_comparison_analysis(
             'ICC panel size': icc_matrix.shape[1],
         })
 
-    expert_rows = expert_reliability.rename(columns={
-        'ICC(2,1) [REML]': 'ICC(2,1)',
-        'ICC(3,1) [REML]': 'ICC(3,1)',
-        'ICC(2,5) [REML]': 'ICC(2,5)',
-        'ICC(3,5) [REML]': 'ICC(3,5)',
-        'Krippendorff alpha [95% rater-bootstrap CI]':
-            'Krippendorff alpha [95% rater-bootstrap CI]',
-    }).copy()
-    expert_rows['Rater Group'] = 'Experts'
-    expert_rows['ICC method'] = 'REML'
-    expert_rows['ICC(2, full panel)'] = np.nan
-    expert_rows['ICC(3, full panel)'] = np.nan
-    expert_rows['ICC panel size'] = np.nan
-    rows.extend(expert_rows.to_dict('records'))
     result = pd.DataFrame(rows)
-    print(
-        'Step 3 inter-rater agreement (student ICCs: balanced ANOVA; '
-        'expert ICCs: REML for incomplete design):'
-    )
-    print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+    if print_results:
+        print(
+            'Student inter-rater agreement (balanced ANOVA ICC; '
+            '95% intervals resample raters, not recordings):'
+        )
+        print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
     return result
 
 
-def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
-    """Compare student and expert reliability coefficients and agreement measures."""
+def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
+    """Plot reliability coefficients and descriptive agreement for one rater group."""
     required_columns = {
         'Rater Group', 'Measure', 'MAD / range', 'Exact agreement (%)',
         'Krippendorff alpha [95% rater-bootstrap CI]',
         'ICC(2,1)', 'ICC(3,1)', 'ICC(2,5)', 'ICC(3,5)',
     }
     if not required_columns.issubset(df_reliability.columns):
-        raise ValueError('Expert reliability results are missing plotting columns')
+        raise ValueError('Reliability results are missing plotting columns')
+    rater_groups = df_reliability['Rater Group'].dropna().unique()
+    if len(rater_groups) != 1:
+        raise ValueError('Plot one rater group at a time')
+    rater_group = rater_groups[0]
+    if rater_group not in ('Students', 'Experts'):
+        raise ValueError(f'Unsupported rater group: {rater_group}')
 
     alpha = df_reliability[
         'Krippendorff alpha [95% rater-bootstrap CI]'
@@ -1143,7 +1137,7 @@ def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
         'Alpha', ascending=True, na_position='last'
     ).reset_index(drop=True)
 
-    colors = {'Students': '#0072B2', 'Experts': '#D55E00'}
+    color = {'Students': '#0072B2', 'Experts': '#D55E00'}[rater_group]
 
     metric_specs = [
         ('Alpha', 'Alpha', 'o'),
@@ -1185,12 +1179,12 @@ def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
                         ], [
                             max(upper - estimate, 0),
                         ]],
-                        fmt='none', ecolor=colors[row['Rater Group']],
+                        fmt='none', ecolor=color,
                         elinewidth=1.1, capsize=2, zorder=1,
                     )
             ax.scatter(
                 estimate, point_y, marker=marker, s=38,
-                color=colors[row['Rater Group']], edgecolor='white',
+                color=color, edgecolor='white',
                 linewidth=0.6, zorder=2,
             )
         mad_range = row['MAD / range']
@@ -1212,9 +1206,7 @@ def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
     ax.set_xlabel('Reliability coefficient')
     ax.set_yticks(
         y,
-        [f'{group}: {measure}' for group, measure in zip(
-            plot_data['Rater Group'], plot_data['Measure']
-        )],
+        plot_data['Measure'],
         fontsize=8.5,
     )
     ax.set_ylim(len(plot_data) - 0.5, -0.5)
@@ -1244,34 +1236,27 @@ def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
         )
         for metric, _, marker in metric_specs
     ]
-    scope_handles = [
-        Line2D([0], [0], color=color, linewidth=2, label=scope)
-        for scope, color in colors.items()
-    ]
     fig.legend(
         handles=metric_handles, loc='lower center', bbox_to_anchor=(0.43, 0.065),
         ncol=len(metric_handles), frameon=False, title='Coefficient',
     )
-    fig.legend(
-        handles=scope_handles, loc='lower center', bbox_to_anchor=(0.43, 0.015),
-        ncol=len(scope_handles), frameon=False, title='Rater group',
-    )
     fig.suptitle(
-        'Student and expert agreement by criterion and holistic score\n'
-        'Alpha whiskers show rater-bootstrap 95% CIs; student ICCs use balanced ANOVA '
-        'and expert ICCs use REML. '
+        f'{rater_group} agreement by measure\n'
+        'Alpha whiskers show rater-bootstrap 95% CIs; '
+        f'ICCs use {df_reliability["ICC method"].iloc[0]}. '
         'Exact agreement and MAD/range are shown at right.',
         y=0.99,
     )
-    fig.tight_layout(rect=(0, 0.13, 1, 0.94))
+    fig.tight_layout(rect=(0, 0.09, 1, 0.94))
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    filename = f'fig_step3_{rater_group.lower()}_agreement.pdf'
     _save_figure(
-        fig, output_dir / 'fig_step3_expert_agreement.pdf',
+        fig, output_dir / filename,
         dpi=150, bbox_inches='tight',
     )
     plt.close(fig)
-    return output_dir / 'fig_step3_expert_agreement.png'
+    return output_dir / Path(filename).with_suffix('.png')
 
 
 def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=1000, seed=42):
