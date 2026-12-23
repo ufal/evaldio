@@ -1038,10 +1038,12 @@ def expert_reliability_analysis(df_expert_ratings, n_boot=2000, seed=42):
 
 
 def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
-    """Plot expert alpha, exact agreement, and normalized disagreement by measure."""
+    """Compare expert reliability coefficients and descriptive agreement measures."""
     required_columns = {
-        'Measure', 'Mean pairwise absolute difference (MAD)', 'MAD / range',
-        'Exact agreement (%)', 'Krippendorff alpha [95% rater-bootstrap CI]',
+        'Measure', 'MAD / range', 'Exact agreement (%)',
+        'Krippendorff alpha [95% rater-bootstrap CI]',
+        'ICC(2,1) [REML]', 'ICC(3,1) [REML]',
+        'ICC(2,5) [REML]', 'ICC(3,5) [REML]',
     }
     if not required_columns.issubset(df_reliability.columns):
         raise ValueError('Expert reliability results are missing plotting columns')
@@ -1073,30 +1075,53 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
         for measure in plot_data['Measure']
     ]
 
+    metric_specs = [
+        ('Alpha', 'Alpha', 'o'),
+        ('ICC(2,1)', 'ICC(2,1) [REML]', 's'),
+        ('ICC(3,1)', 'ICC(3,1) [REML]', '^'),
+        ('ICC(2,5)', 'ICC(2,5) [REML]', 'D'),
+        ('ICC(3,5)', 'ICC(3,5) [REML]', 'v'),
+    ]
+    metric_offsets = np.linspace(-0.24, 0.24, len(metric_specs))
+    coefficient_columns = ['Alpha'] + [
+        column for _, column, _ in metric_specs[1:]
+    ]
+    finite_coefficients = plot_data[coefficient_columns].to_numpy(dtype=float)
+    finite_coefficients = finite_coefficients[np.isfinite(finite_coefficients)]
+    if not finite_coefficients.size:
+        finite_coefficients = np.array([0.0, 1.0])
+    axis_min = min(-0.2, float(finite_coefficients.min()) - 0.05)
+    axis_max = max(1.0, float(finite_coefficients.max()) + 0.05)
+
     fig, (ax, stats_ax) = plt.subplots(
-        1, 2, figsize=(13, 8), sharey=True,
+        1, 2, figsize=(14, 8.5), sharey=True,
         gridspec_kw={'width_ratios': [3, 1.55], 'wspace': 0.04},
     )
     y = np.arange(len(plot_data))
     for index, row in plot_data.iterrows():
-        mad_range = row['MAD / range']
-        marker_size = 60 + 600 * mad_range if np.isfinite(mad_range) else 60
-        estimate = row['Alpha']
-        if np.isfinite(estimate):
-            lower = row['Alpha lower']
-            upper = row['Alpha upper']
-            xerr = (
-                [[max(estimate - lower, 0)], [max(upper - estimate, 0)]]
-                if np.isfinite(lower) and np.isfinite(upper)
-                else None
-            )
-            ax.errorbar(
-                estimate, index, xerr=xerr, fmt='none', ecolor='#555555',
-                elinewidth=1.2, capsize=2, zorder=1,
-            )
+        for offset, (metric, column, marker) in zip(metric_offsets, metric_specs):
+            estimate = row[column]
+            if not np.isfinite(estimate):
+                continue
+            point_y = index + offset
+            if metric == 'Alpha':
+                lower = row['Alpha lower']
+                upper = row['Alpha upper']
+                if np.isfinite(lower) and np.isfinite(upper):
+                    ax.errorbar(
+                        estimate, point_y,
+                        xerr=[[
+                            max(estimate - lower, 0),
+                        ], [
+                            max(upper - estimate, 0),
+                        ]],
+                        fmt='none', ecolor=colors[scopes[index]],
+                        elinewidth=1.1, capsize=2, zorder=1,
+                    )
             ax.scatter(
-                estimate, index, s=marker_size, color=colors[scopes[index]],
-                edgecolor='white', linewidth=0.7, zorder=2,
+                estimate, point_y, marker=marker, s=38,
+                color=colors[scopes[index]], edgecolor='white',
+                linewidth=0.6, zorder=2,
             )
         stats_ax.text(
             0.06, index,
@@ -1111,9 +1136,9 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
         )
 
     ax.axvline(0, color='#333333', linewidth=0.9)
-    ax.set_xlim(-0.3, 1.0)
-    ax.set_xticks(np.arange(-0.2, 1.01, 0.2))
-    ax.set_xlabel("Ordinal Krippendorff's alpha")
+    ax.set_xlim(axis_min, axis_max)
+    ax.set_xticks(np.arange(np.floor(axis_min * 5) / 5, axis_max + 0.01, 0.2))
+    ax.set_xlabel('Reliability coefficient')
     ax.set_yticks(y, plot_data['Measure'], fontsize=8.5)
     ax.set_ylim(len(plot_data) - 0.5, -0.5)
     ax.grid(axis='x', alpha=0.2)
@@ -1135,32 +1160,32 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
     stats_ax.set_ylim(ax.get_ylim())
 
     from matplotlib.lines import Line2D
-    scope_handles = [
+    metric_handles = [
         Line2D(
-            [0], [0], marker='o', linestyle='none', markersize=7,
-            markerfacecolor=color, markeredgecolor='white', label=scope,
+            [0], [0], marker=marker, linestyle='none', markersize=6,
+            markerfacecolor='#777777', markeredgecolor='white', label=metric,
         )
+        for metric, _, marker in metric_specs
+    ]
+    scope_handles = [
+        Line2D([0], [0], color=color, linewidth=2, label=scope)
         for scope, color in colors.items()
     ]
-    size_handles = [
-        plt.scatter([], [], s=60 + 600 * value, color='#888888', label=f'{value:.2f}')
-        for value in (0.05, 0.15, 0.30)
-    ]
     fig.legend(
-        handles=scope_handles, loc='lower center', bbox_to_anchor=(0.40, 0.015),
-        ncol=len(scope_handles), frameon=False, title='Measure',
+        handles=metric_handles, loc='lower center', bbox_to_anchor=(0.43, 0.065),
+        ncol=len(metric_handles), frameon=False, title='Coefficient',
     )
     fig.legend(
-        handles=size_handles, loc='lower center', bbox_to_anchor=(0.82, 0.015),
-        ncol=len(size_handles), frameon=False, title='Bubble size: MAD/range',
+        handles=scope_handles, loc='lower center', bbox_to_anchor=(0.43, 0.015),
+        ncol=len(scope_handles), frameon=False, title='Rubric scope',
     )
     fig.suptitle(
         'Expert agreement by criterion and holistic score\n'
-        'Points show alpha (whiskers: rater-bootstrap 95% CI); '
-        'exact agreement and normalized MAD are shown at right.',
+        'Alpha whiskers show rater-bootstrap 95% CIs; ICCs are REML point estimates. '
+        'Exact agreement and MAD/range are shown at right.',
         y=0.99,
     )
-    fig.tight_layout(rect=(0, 0.09, 1, 0.94))
+    fig.tight_layout(rect=(0, 0.13, 1, 0.94))
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     _save_figure(
