@@ -935,6 +935,108 @@ def reliability_analysis(df_ratings, n_boot=2000, seed=42):
     return result
 
 
+def expert_reliability_analysis(df_expert_ratings, n_boot=2000, seed=42):
+    """Summarize expert agreement for rubric criteria and holistic scores."""
+    rng = np.random.default_rng(seed)
+    measures = [
+        (criterion, criterion, EXPERT_CRITERION_MAX[criterion])
+        for criterion in EXPERT_CRITERIA
+    ] + [
+        ('Task 2 + Global total (%)', 'Expert_Task2_Global_Percent', 100),
+        ('Full exam total (%)', 'Expert_Full_Exam_Percent', 100),
+    ]
+    rows = []
+    for label, column, score_range in measures:
+        matrix = df_expert_ratings.pivot_table(
+            index='Recording_Key', columns='expert id', values=column
+        ).to_numpy(dtype=float)
+        values = matrix[np.isfinite(matrix)]
+        pairwise_differences = [
+            abs(left - right)
+            for ratings in matrix
+            for left, right in combinations(ratings[np.isfinite(ratings)], 2)
+        ]
+        alpha_samples = []
+        for _ in range(n_boot):
+            sampled = rng.integers(0, matrix.shape[1], size=matrix.shape[1])
+            alpha_samples.append(krippendorff_alpha_ordinal(matrix[:, sampled]))
+        finite_alpha_samples = np.asarray(alpha_samples, dtype=float)
+        finite_alpha_samples = finite_alpha_samples[np.isfinite(finite_alpha_samples)]
+        alpha_ci = (
+            np.percentile(finite_alpha_samples, [2.5, 97.5])
+            if finite_alpha_samples.size
+            else (np.nan, np.nan)
+        )
+
+        ratings = df_expert_ratings[
+            ['Recording_Key', 'expert id', column]
+        ].rename(columns={
+            'Recording_Key': 'recording_id',
+            'expert id': 'rater_id',
+            column: 'score',
+        })
+        if np.unique(values).size < 2:
+            components = None
+            fit_status = 'constant scores; ICC undefined'
+        else:
+            try:
+                components = _fit_lmm_variance_components(
+                    ratings, f'Expert {label}', verbose=False
+                )
+                fit_status = 'fitted'
+            except (RuntimeError, ValueError) as error:
+                components = None
+                fit_status = f'REML failed: {error}'
+
+        if components is None:
+            icc21 = icc31 = icc25 = icc35 = np.nan
+        else:
+            speaker = components['sigma2_speaker']
+            rater = components['sigma2_rater']
+            error = components['sigma2_error']
+            icc21_denominator = speaker + rater + error
+            icc31_denominator = speaker + error
+            icc25_denominator = speaker + (rater + error) / 5
+            icc35_denominator = speaker + error / 5
+            icc21 = speaker / icc21_denominator if icc21_denominator > 0 else np.nan
+            icc31 = speaker / icc31_denominator if icc31_denominator > 0 else np.nan
+            icc25 = speaker / icc25_denominator if icc25_denominator > 0 else np.nan
+            icc35 = speaker / icc35_denominator if icc35_denominator > 0 else np.nan
+
+        rows.append({
+            'Measure': label,
+            'Possible range': score_range,
+            'Mean': float(values.mean()) if values.size else np.nan,
+            'Variance': float(values.var(ddof=1)) if values.size > 1 else np.nan,
+            'Mean pairwise absolute difference (MAD)': (
+                float(np.mean(pairwise_differences))
+                if pairwise_differences else np.nan
+            ),
+            'MAD / range': (
+                float(np.mean(pairwise_differences) / score_range)
+                if pairwise_differences and score_range > 0 else np.nan
+            ),
+            'Exact agreement (%)': pairwise_exact_agreement(matrix) * 100,
+            'Krippendorff alpha [95% rater-bootstrap CI]': (
+                f'{krippendorff_alpha_ordinal(matrix):.3f} '
+                f'[{alpha_ci[0]:.3f}, {alpha_ci[1]:.3f}]'
+            ),
+            'ICC(2,1) [REML]': icc21,
+            'ICC(3,1) [REML]': icc31,
+            'ICC(2,5) [REML]': icc25,
+            'ICC(3,5) [REML]': icc35,
+            'ICC fit status': fit_status,
+        })
+
+    result = pd.DataFrame(rows)
+    print(
+        'Expert inter-rater agreement (pairwise statistics use raters sharing '
+        'each recording; ICCs use REML for the incomplete design):'
+    )
+    print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+    return result
+
+
 def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=1000, seed=42):
     rng = np.random.default_rng(seed)
     boot_results = {domain: {'ICC21': [], 'ICC2k': [], 'Alpha': []} for domain in DOMAINS}
@@ -1498,7 +1600,7 @@ def parallel_panel_reliability_analysis(
     return result
 
 
-def _fit_lmm_variance_components(ratings, panel_name):
+def _fit_lmm_variance_components(ratings, panel_name, verbose=True):
     import statsmodels.formula.api as smf
 
     data = ratings[['recording_id', 'rater_id', 'score']].copy()
@@ -1513,8 +1615,9 @@ def _fit_lmm_variance_components(ratings, panel_name):
     )
     data['rater_code'], _ = pd.factorize(data['rater_id'], sort=False)
 
-    print(f'Fitting REML mixed model for {panel_name}...', file=sys.stderr)
-    print(data.head(n=10), file=sys.stderr)
+    if verbose:
+        print(f'Fitting REML mixed model for {panel_name}...', file=sys.stderr)
+        print(data.head(n=10), file=sys.stderr)
     model = smf.mixedlm(
         'score ~ 1',
         data,
@@ -1551,7 +1654,12 @@ def _fit_lmm_variance_components(ratings, panel_name):
         random_effects[f'speaker[C(recording_code)[{index}]]']
         for index in range(len(recording_levels))
     ], dtype=float)
-    print(f'sigma2_speaker={variance_components["speaker"]:.4f}, sigma2_rater={variance_components["rater"]:.4f}', file=sys.stderr)
+    if verbose:
+        print(
+            f'sigma2_speaker={variance_components["speaker"]:.4f}, '
+            f'sigma2_rater={variance_components["rater"]:.4f}',
+            file=sys.stderr,
+        )
     return {
         'intercept': float(result.fe_params.iloc[0]),
         'speaker_effects': speaker_effects,
