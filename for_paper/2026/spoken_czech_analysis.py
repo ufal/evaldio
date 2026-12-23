@@ -896,7 +896,7 @@ def krippendorff_alpha_ordinal(matrix):
     )
 
 
-def reliability_analysis(df_ratings, n_boot=2000, seed=42):
+def reliability_analysis(df_ratings, n_boot=2000, seed=42, print_results=True):
     rng = np.random.default_rng(seed)
     rows = []
     for domain in DOMAINS:
@@ -930,12 +930,15 @@ def reliability_analysis(df_ratings, n_boot=2000, seed=42):
             'ICC(3,k) [complete panel]': point[3],
         })
     result = pd.DataFrame(rows)
-    print('Inter-rater reliability (95% intervals resample raters, not recordings):')
-    print(result.to_string(index=False))
+    if print_results:
+        print('Inter-rater reliability (95% intervals resample raters, not recordings):')
+        print(result.to_string(index=False))
     return result
 
 
-def expert_reliability_analysis(df_expert_ratings, n_boot=2000, seed=42):
+def expert_reliability_analysis(
+    df_expert_ratings, n_boot=2000, seed=42, print_results=True
+):
     """Summarize expert agreement for rubric criteria and holistic scores."""
     rng = np.random.default_rng(seed)
     measures = [
@@ -1029,21 +1032,100 @@ def expert_reliability_analysis(df_expert_ratings, n_boot=2000, seed=42):
         })
 
     result = pd.DataFrame(rows)
+    if print_results:
+        print(
+            'Expert inter-rater agreement (pairwise statistics use raters sharing '
+            'each recording; ICCs use REML for the incomplete design):'
+        )
+        print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
+    return result
+
+
+def agreement_comparison_analysis(
+    df_student_ratings, df_expert_ratings, n_boot=2000, seed=42
+):
+    """Return one comparable Step 3 agreement table for students and experts."""
+    student_reliability = reliability_analysis(
+        df_student_ratings, n_boot=n_boot, seed=seed, print_results=False
+    ).set_index('Criterion')
+    expert_reliability = expert_reliability_analysis(
+        df_expert_ratings, n_boot=n_boot, seed=seed, print_results=False
+    )
+    rows = []
+    for domain in DOMAINS:
+        matrix = df_student_ratings.pivot(
+            index='Recording', columns='Rater', values=domain
+        ).to_numpy(dtype=float)
+        values = matrix[np.isfinite(matrix)]
+        complete = np.isfinite(matrix).all(axis=0)
+        icc_matrix = matrix[:, complete]
+        point = compute_icc_variants(icc_matrix)
+        alpha_result = student_reliability.loc[domain]
+        alpha, alpha_lower, alpha_upper = map(
+            float,
+            re.match(
+                r'^\s*([-+]?\d*\.?\d+)\s+\[([-+]?\d*\.?\d+),\s*'
+                r'([-+]?\d*\.?\d+)\]',
+                alpha_result['Krippendorff alpha [95% CI]'],
+            ).groups(),
+        )
+        pairwise_differences = [
+            abs(left - right)
+            for ratings in matrix
+            for left, right in combinations(ratings[np.isfinite(ratings)], 2)
+        ]
+        score_range = 9
+        rows.append({
+            'Rater Group': 'Students',
+            'Measure': DOMAIN_LABELS[domain],
+            'Possible range': score_range,
+            'Mean': float(values.mean()),
+            'Variance': float(values.var(ddof=1)),
+            'Mean pairwise absolute difference (MAD)': float(np.mean(pairwise_differences)),
+            'MAD / range': float(np.mean(pairwise_differences) / score_range),
+            'Exact agreement (%)': pairwise_exact_agreement(matrix) * 100,
+            'Krippendorff alpha [95% rater-bootstrap CI]': (
+                f'{alpha:.3f} [{alpha_lower:.3f}, {alpha_upper:.3f}]'
+            ),
+            'ICC(2,1)': point[0],
+            'ICC(3,1)': point[1],
+            'ICC(2,5)': 5 * point[0] / (1 + 4 * point[0]),
+            'ICC(3,5)': 5 * point[1] / (1 + 4 * point[1]),
+            'ICC method': 'Balanced ANOVA',
+            'ICC(2, full panel)': point[2],
+            'ICC(3, full panel)': point[3],
+            'ICC panel size': icc_matrix.shape[1],
+        })
+
+    expert_rows = expert_reliability.rename(columns={
+        'ICC(2,1) [REML]': 'ICC(2,1)',
+        'ICC(3,1) [REML]': 'ICC(3,1)',
+        'ICC(2,5) [REML]': 'ICC(2,5)',
+        'ICC(3,5) [REML]': 'ICC(3,5)',
+        'Krippendorff alpha [95% rater-bootstrap CI]':
+            'Krippendorff alpha [95% rater-bootstrap CI]',
+    }).copy()
+    expert_rows['Rater Group'] = 'Experts'
+    expert_rows['ICC method'] = 'REML'
+    expert_rows['ICC(2, full panel)'] = np.nan
+    expert_rows['ICC(3, full panel)'] = np.nan
+    expert_rows['ICC panel size'] = np.nan
+    rows.extend(expert_rows.to_dict('records'))
+    result = pd.DataFrame(rows)
     print(
-        'Expert inter-rater agreement (pairwise statistics use raters sharing '
-        'each recording; ICCs use REML for the incomplete design):'
+        'Step 3 inter-rater agreement (student ICCs: balanced ANOVA; '
+        'expert ICCs: REML for incomplete design):'
     )
     print(result.to_string(index=False, float_format=lambda value: f'{value:.3f}'))
     return result
 
 
-def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
-    """Compare expert reliability coefficients and descriptive agreement measures."""
+def plot_agreement_comparison(df_reliability, output_dir=Path('outputs')):
+    """Compare student and expert reliability coefficients and agreement measures."""
     required_columns = {
-        'Measure', 'MAD / range', 'Exact agreement (%)',
+        'Rater Group', 'Measure', 'MAD / range', 'Exact agreement (%)',
         'Krippendorff alpha [95% rater-bootstrap CI]',
-        'ICC(2,1) [REML]', 'ICC(3,1) [REML]',
-        'ICC(2,5) [REML]', 'ICC(3,5) [REML]',
+        'ICC(2,1)', 'ICC(3,1)', 'ICC(2,5)', 'ICC(3,5)',
     }
     if not required_columns.issubset(df_reliability.columns):
         raise ValueError('Expert reliability results are missing plotting columns')
@@ -1061,26 +1143,14 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
         'Alpha', ascending=True, na_position='last'
     ).reset_index(drop=True)
 
-    colors = {
-        'Task1': '#56B4E9',
-        'Task2': '#009E73',
-        'Task3': '#CC79A7',
-        'Global': '#E69F00',
-        'Holistic': '#666666',
-    }
-    scopes = [
-        measure.split(':', 1)[0]
-        if measure.startswith(('Task1:', 'Task2:', 'Task3:', 'Global:'))
-        else 'Holistic'
-        for measure in plot_data['Measure']
-    ]
+    colors = {'Students': '#0072B2', 'Experts': '#D55E00'}
 
     metric_specs = [
         ('Alpha', 'Alpha', 'o'),
-        ('ICC(2,1)', 'ICC(2,1) [REML]', 's'),
-        ('ICC(3,1)', 'ICC(3,1) [REML]', '^'),
-        ('ICC(2,5)', 'ICC(2,5) [REML]', 'D'),
-        ('ICC(3,5)', 'ICC(3,5) [REML]', 'v'),
+        ('ICC(2,1)', 'ICC(2,1)', 's'),
+        ('ICC(3,1)', 'ICC(3,1)', '^'),
+        ('ICC(2,5)', 'ICC(2,5)', 'D'),
+        ('ICC(3,5)', 'ICC(3,5)', 'v'),
     ]
     metric_offsets = np.linspace(-0.24, 0.24, len(metric_specs))
     coefficient_columns = ['Alpha'] + [
@@ -1115,12 +1185,12 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
                         ], [
                             max(upper - estimate, 0),
                         ]],
-                        fmt='none', ecolor=colors[scopes[index]],
+                        fmt='none', ecolor=colors[row['Rater Group']],
                         elinewidth=1.1, capsize=2, zorder=1,
                     )
             ax.scatter(
                 estimate, point_y, marker=marker, s=38,
-                color=colors[scopes[index]], edgecolor='white',
+                color=colors[row['Rater Group']], edgecolor='white',
                 linewidth=0.6, zorder=2,
             )
         mad_range = row['MAD / range']
@@ -1140,7 +1210,13 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
     ax.set_xlim(axis_min, axis_max)
     ax.set_xticks(np.arange(np.floor(axis_min * 5) / 5, axis_max + 0.01, 0.2))
     ax.set_xlabel('Reliability coefficient')
-    ax.set_yticks(y, plot_data['Measure'], fontsize=8.5)
+    ax.set_yticks(
+        y,
+        [f'{group}: {measure}' for group, measure in zip(
+            plot_data['Rater Group'], plot_data['Measure']
+        )],
+        fontsize=8.5,
+    )
     ax.set_ylim(len(plot_data) - 0.5, -0.5)
     ax.grid(axis='x', alpha=0.2)
     ax.set_axisbelow(True)
@@ -1178,11 +1254,12 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
     )
     fig.legend(
         handles=scope_handles, loc='lower center', bbox_to_anchor=(0.43, 0.015),
-        ncol=len(scope_handles), frameon=False, title='Rubric scope',
+        ncol=len(scope_handles), frameon=False, title='Rater group',
     )
     fig.suptitle(
-        'Expert agreement by criterion and holistic score\n'
-        'Alpha whiskers show rater-bootstrap 95% CIs; ICCs are REML point estimates. '
+        'Student and expert agreement by criterion and holistic score\n'
+        'Alpha whiskers show rater-bootstrap 95% CIs; student ICCs use balanced ANOVA '
+        'and expert ICCs use REML. '
         'Exact agreement and MAD/range are shown at right.',
         y=0.99,
     )
