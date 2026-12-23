@@ -1956,6 +1956,10 @@ def parallel_panel_icc_validation(
     sigma2_speaker = (ms_speaker - ms_error) / n_students
     sigma2_rater = (ms_rater - ms_error) / n_recordings
     sigma2_error = ms_error
+    ms_within_speaker = np.square(
+        student_matrix - student_matrix.mean(axis=1, keepdims=True)
+    ).sum() / (n_recordings * (n_students - 1))
+    sigma2_speaker_oneway = (ms_speaker - ms_within_speaker) / n_students
     icc21_anova, _ = compute_icc(student_matrix)
     icc21_from_components = sigma2_speaker / (
         sigma2_speaker + sigma2_rater + sigma2_error
@@ -1967,6 +1971,15 @@ def parallel_panel_icc_validation(
     df_validation['ICC_anova'] = (
         panel_size_values * icc21_anova
         / (1 + (panel_size_values - 1) * icc21_anova)
+    )
+    one_way_denominator = (
+        sigma2_speaker_oneway + ms_within_speaker / panel_size_values
+    )
+    df_validation['ICC_anova_oneway'] = np.divide(
+        sigma2_speaker_oneway,
+        one_way_denominator,
+        out=np.full(panel_size_values.shape, np.nan, dtype=float),
+        where=one_way_denominator > 0,
     )
     if df_lmm_variance_components is None:
         student_ratings = df_student_ratings[
@@ -2026,12 +2039,20 @@ def parallel_panel_icc_validation(
     ])
     mae_emp, max_delta_emp = summary.iloc[0][['MAE', 'Max |Delta|']]
     mae_lmm, max_delta_lmm = summary.iloc[1][['MAE', 'Max |Delta|']]
-    print('Theoretical ANOVA variance components (single-rater):')
+    print('Theoretical two-way ANOVA variance components (single-rater):')
     print(pd.Series({
         'sigma^2_speaker': sigma2_speaker,
         'sigma^2_rater': sigma2_rater,
         'sigma^2_error': sigma2_error,
         'ICC(2,1)': icc21_anova,
+    }).to_string(float_format=lambda value: f'{value:.4f}'))
+    print('\nTheoretical one-way ANOVA variance components:')
+    print(pd.Series({
+        'sigma^2_speaker': sigma2_speaker_oneway,
+        'sigma^2_within-speaker': ms_within_speaker,
+        'ICC(1,1)': sigma2_speaker_oneway / (
+            sigma2_speaker_oneway + ms_within_speaker
+        ),
     }).to_string(float_format=lambda value: f'{value:.4f}'))
     print('\nREML LMM variance components:')
     print(pd.Series({
@@ -2039,11 +2060,12 @@ def parallel_panel_icc_validation(
         'sigma^2_rater': sigma2_lmm_rater,
         'sigma^2_error': sigma2_lmm_error,
     }).to_string(float_format=lambda value: f'{value:.4f}'))
-    print('\nThree-method ICC comparison by student panel size:')
+    print('\nICC comparison by student panel size:')
     print(df_validation[[
-        'ICC_anova', 'ICC_lmm', 'Median Reliability', '95% CI lower',
-        '95% CI upper', 'Delta_emp_ANOVA', 'Delta_lmm_ANOVA',
+        'ICC_anova_oneway', 'ICC_anova', 'ICC_lmm', 'Median Reliability',
+        '95% CI lower', '95% CI upper', 'Delta_emp_ANOVA', 'Delta_lmm_ANOVA',
     ]].rename(columns={
+        'ICC_anova_oneway': 'ICC_anova(1,p)',
         'ICC_anova': 'ICC_anova(2,m)',
         'ICC_lmm': 'ICC_lmm(2,m)',
         'Median Reliability': 'ICC_emp(m)',
@@ -2058,6 +2080,7 @@ def parallel_panel_icc_validation(
     empirical = df_validation['Median Reliability'].to_numpy(dtype=float)
     ci_lower = df_validation['95% CI lower'].to_numpy(dtype=float)
     ci_upper = df_validation['95% CI upper'].to_numpy(dtype=float)
+    anova_oneway = df_validation['ICC_anova_oneway'].to_numpy(dtype=float)
     anova = df_validation['ICC_anova'].to_numpy(dtype=float)
     lmm = df_validation['ICC_lmm'].to_numpy(dtype=float)
     delta_emp_anova = df_validation['Delta_emp_ANOVA'].to_numpy(dtype=float)
@@ -2065,6 +2088,10 @@ def parallel_panel_icc_validation(
     ax1.plot(
         panel_size_values, anova, color='#D55E00', linewidth=2.2,
         linestyle='-', label='Theoretical ANOVA ICC(2,m)',
+    )
+    ax1.plot(
+        panel_size_values, anova_oneway, color='#CC79A7', linewidth=2.0,
+        linestyle='-.', label='Theoretical ANOVA ICC(1,p)',
     )
     ax1.plot(
         panel_size_values, lmm, color='#009E73', linewidth=2.0,
@@ -2092,7 +2119,7 @@ def parallel_panel_icc_validation(
     ax1.set_ylabel('Inter-Rater Reliability / ICC')
     ax2.set_ylabel('Delta (Residual Difference)')
     ax1.set_xlabel('Student Panel Size (m)')
-    ax1.set_ylim(0.60, 1.00)
+    ax1.set_ylim(min(0.60, float(np.nanmin(anova_oneway)) - 0.02), 1.00)
     x_padding = max(1, (panel_size_values.max() - panel_size_values.min()) * 0.04)
     ax1.set_xlim(panel_size_values.min() - x_padding, panel_size_values.max() + x_padding)
     ax1.set_xticks(panel_size_values)
