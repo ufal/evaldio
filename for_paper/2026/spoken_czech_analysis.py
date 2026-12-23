@@ -1123,6 +1123,7 @@ def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
                 color=colors[scopes[index]], edgecolor='white',
                 linewidth=0.6, zorder=2,
             )
+        mad_range = row['MAD / range']
         stats_ax.text(
             0.06, index,
             f'{row["Exact agreement (%)"]:.1f}%'
