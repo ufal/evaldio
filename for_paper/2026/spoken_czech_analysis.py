@@ -1090,11 +1090,9 @@ def student_reliability_analysis(
             'ICC(2,1) [95% rater-bootstrap CI]':
                 alpha_result.get('ICC(2,1) [95% rater-bootstrap CI]'),
             'ICC(3,1)': point[1],
-            'ICC(2,5)': 5 * point[0] / (1 + 4 * point[0]),
-            'ICC(3,5)': 5 * point[1] / (1 + 4 * point[1]),
+            'ICC(2,90)': point[2],
+            'ICC(3,90)': point[3],
             'ICC method': 'Balanced ANOVA',
-            'ICC(2, full panel)': point[2],
-            'ICC(3, full panel)': point[3],
             'ICC panel size': icc_matrix.shape[1],
         })
 
@@ -1113,7 +1111,7 @@ def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
     required_columns = {
         'Rater Group', 'Measure', 'MAD / range', 'Exact agreement (%)',
         'Krippendorff alpha [95% rater-bootstrap CI]',
-        'ICC(2,1)', 'ICC(3,1)', 'ICC(2,5)', 'ICC(3,5)',
+        'ICC(2,1)', 'ICC(3,1)',
     }
     if not required_columns.issubset(df_reliability.columns):
         raise ValueError('Reliability results are missing plotting columns')
@@ -1143,9 +1141,15 @@ def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
         ('Alpha', 'Alpha', 'o'),
         ('ICC(2,1)', 'ICC(2,1)', 's'),
         ('ICC(3,1)', 'ICC(3,1)', '^'),
-        ('ICC(2,5)', 'ICC(2,5)', 'D'),
-        ('ICC(3,5)', 'ICC(3,5)', 'v'),
     ]
+    panel_size = 5 if rater_group == 'Experts' else 90
+    metric_specs.extend([
+        (f'ICC(2,{panel_size})', f'ICC(2,{panel_size})', 'D'),
+        (f'ICC(3,{panel_size})', f'ICC(3,{panel_size})', 'v'),
+    ])
+    if not set(column for _, column, _ in metric_specs).issubset(
+            df_reliability.columns):
+        raise ValueError(f'{rater_group} reliability results lack ICC({panel_size})')
     metric_offsets = np.linspace(-0.24, 0.24, len(metric_specs))
     coefficient_columns = ['Alpha'] + [
         column for _, column, _ in metric_specs[1:]
@@ -1243,7 +1247,8 @@ def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
     fig.suptitle(
         f'{rater_group} agreement by measure\n'
         'Alpha whiskers show rater-bootstrap 95% CIs; '
-        f'ICCs use {df_reliability["ICC method"].iloc[0]}. '
+        f'ICCs use {df_reliability["ICC method"].iloc[0]}; '
+        f'group ICCs use k={panel_size}. '
         'Exact agreement and MAD/range are shown at right.',
         y=0.99,
     )
