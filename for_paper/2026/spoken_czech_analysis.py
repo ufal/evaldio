@@ -1037,6 +1037,140 @@ def expert_reliability_analysis(df_expert_ratings, n_boot=2000, seed=42):
     return result
 
 
+def plot_expert_reliability(df_reliability, output_dir=Path('outputs')):
+    """Plot expert alpha, exact agreement, and normalized disagreement by measure."""
+    required_columns = {
+        'Measure', 'Mean pairwise absolute difference (MAD)', 'MAD / range',
+        'Exact agreement (%)', 'Krippendorff alpha [95% rater-bootstrap CI]',
+    }
+    if not required_columns.issubset(df_reliability.columns):
+        raise ValueError('Expert reliability results are missing plotting columns')
+
+    alpha = df_reliability[
+        'Krippendorff alpha [95% rater-bootstrap CI]'
+    ].astype(str).str.extract(
+        r'^\s*([-+]?\d*\.?\d+)\s+\[([-+]?\d*\.?\d+),\s*([-+]?\d*\.?\d+)\]'
+    ).apply(pd.to_numeric, errors='coerce')
+    plot_data = df_reliability.copy()
+    plot_data['Alpha'] = alpha[0]
+    plot_data['Alpha lower'] = alpha[1]
+    plot_data['Alpha upper'] = alpha[2]
+    plot_data = plot_data.sort_values(
+        'Alpha', ascending=True, na_position='last'
+    ).reset_index(drop=True)
+
+    colors = {
+        'Task1': '#56B4E9',
+        'Task2': '#009E73',
+        'Task3': '#CC79A7',
+        'Global': '#E69F00',
+        'Holistic': '#666666',
+    }
+    scopes = [
+        measure.split(':', 1)[0]
+        if measure.startswith(('Task1:', 'Task2:', 'Task3:', 'Global:'))
+        else 'Holistic'
+        for measure in plot_data['Measure']
+    ]
+
+    fig, (ax, stats_ax) = plt.subplots(
+        1, 2, figsize=(13, 8), sharey=True,
+        gridspec_kw={'width_ratios': [3, 1.55], 'wspace': 0.04},
+    )
+    y = np.arange(len(plot_data))
+    for index, row in plot_data.iterrows():
+        mad_range = row['MAD / range']
+        marker_size = 60 + 600 * mad_range if np.isfinite(mad_range) else 60
+        estimate = row['Alpha']
+        if np.isfinite(estimate):
+            lower = row['Alpha lower']
+            upper = row['Alpha upper']
+            xerr = (
+                [[max(estimate - lower, 0)], [max(upper - estimate, 0)]]
+                if np.isfinite(lower) and np.isfinite(upper)
+                else None
+            )
+            ax.errorbar(
+                estimate, index, xerr=xerr, fmt='none', ecolor='#555555',
+                elinewidth=1.2, capsize=2, zorder=1,
+            )
+            ax.scatter(
+                estimate, index, s=marker_size, color=colors[scopes[index]],
+                edgecolor='white', linewidth=0.7, zorder=2,
+            )
+        stats_ax.text(
+            0.06, index,
+            f'{row["Exact agreement (%)"]:.1f}%'
+            if np.isfinite(row['Exact agreement (%)']) else 'n/a',
+            ha='left', va='center', fontsize=8.5,
+        )
+        stats_ax.text(
+            0.64, index,
+            f'{mad_range:.3f}' if np.isfinite(mad_range) else 'n/a',
+            ha='left', va='center', fontsize=8.5,
+        )
+
+    ax.axvline(0, color='#333333', linewidth=0.9)
+    ax.set_xlim(-0.3, 1.0)
+    ax.set_xticks(np.arange(-0.2, 1.01, 0.2))
+    ax.set_xlabel("Ordinal Krippendorff's alpha")
+    ax.set_yticks(y, plot_data['Measure'], fontsize=8.5)
+    ax.set_ylim(len(plot_data) - 0.5, -0.5)
+    ax.grid(axis='x', alpha=0.2)
+    ax.set_axisbelow(True)
+
+    stats_ax.set_xlim(0, 1)
+    stats_ax.set_xticks([])
+    stats_ax.tick_params(axis='y', left=False, labelleft=False)
+    for spine in stats_ax.spines.values():
+        spine.set_visible(False)
+    stats_ax.text(
+        0.06, 1.015, 'Exact agr.', transform=stats_ax.transAxes,
+        ha='left', va='bottom', fontsize=8.5, fontweight='bold',
+    )
+    stats_ax.text(
+        0.64, 1.015, 'MAD/range', transform=stats_ax.transAxes,
+        ha='left', va='bottom', fontsize=8.5, fontweight='bold',
+    )
+    stats_ax.set_ylim(ax.get_ylim())
+
+    from matplotlib.lines import Line2D
+    scope_handles = [
+        Line2D(
+            [0], [0], marker='o', linestyle='none', markersize=7,
+            markerfacecolor=color, markeredgecolor='white', label=scope,
+        )
+        for scope, color in colors.items()
+    ]
+    size_handles = [
+        plt.scatter([], [], s=60 + 600 * value, color='#888888', label=f'{value:.2f}')
+        for value in (0.05, 0.15, 0.30)
+    ]
+    fig.legend(
+        handles=scope_handles, loc='lower center', bbox_to_anchor=(0.40, 0.015),
+        ncol=len(scope_handles), frameon=False, title='Measure',
+    )
+    fig.legend(
+        handles=size_handles, loc='lower center', bbox_to_anchor=(0.82, 0.015),
+        ncol=len(size_handles), frameon=False, title='Bubble size: MAD/range',
+    )
+    fig.suptitle(
+        'Expert agreement by criterion and holistic score\n'
+        'Points show alpha (whiskers: rater-bootstrap 95% CI); '
+        'exact agreement and normalized MAD are shown at right.',
+        y=0.99,
+    )
+    fig.tight_layout(rect=(0, 0.09, 1, 0.94))
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _save_figure(
+        fig, output_dir / 'fig_step3_expert_agreement.pdf',
+        dpi=150, bbox_inches='tight',
+    )
+    plt.close(fig)
+    return output_dir / 'fig_step3_expert_agreement.png'
+
+
 def target_bootstrap_analysis(df_ratings, output_dir=Path('outputs'), n_boot=1000, seed=42):
     rng = np.random.default_rng(seed)
     boot_results = {domain: {'ICC21': [], 'ICC2k': [], 'Alpha': []} for domain in DOMAINS}
