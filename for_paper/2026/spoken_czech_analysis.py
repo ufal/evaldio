@@ -1143,13 +1143,22 @@ def plot_agreement_summary(df_reliability, output_dir=Path('outputs')):
         ('ICC(3,1)', 'ICC(3,1)', '^'),
     ]
     panel_size = 5 if rater_group == 'Experts' else 90
-    metric_specs.extend([
-        (f'ICC(2,{panel_size})', f'ICC(2,{panel_size})', 'D'),
-        (f'ICC(3,{panel_size})', f'ICC(3,{panel_size})', 'v'),
-    ])
-    if not set(column for _, column, _ in metric_specs).issubset(
-            df_reliability.columns):
-        raise ValueError(f'{rater_group} reliability results lack ICC({panel_size})')
+    panel_metric_specs = {
+        'Students': [('ICC(2,90)', 'ICC(2,90)', 'D'),
+                     ('ICC(3,90)', 'ICC(3,90)', 'v')],
+        'Experts': [('ICC(2,5)', 'ICC(2,5)', 'D'),
+                    ('ICC(3,5)', 'ICC(3,5)', 'v')],
+    }[rater_group]
+    metric_specs.extend(panel_metric_specs)
+    missing_columns = sorted({
+        column for _, column, _ in metric_specs
+        if column not in df_reliability.columns
+    })
+    if missing_columns:
+        raise ValueError(
+            f'{rater_group} reliability results are missing plot columns: '
+            f'{", ".join(missing_columns)}'
+        )
     metric_offsets = np.linspace(-0.24, 0.24, len(metric_specs))
     coefficient_columns = ['Alpha'] + [
         column for _, column, _ in metric_specs[1:]
